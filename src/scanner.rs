@@ -1,0 +1,1068 @@
+//! Scan orchestration with bounded concurrency, cancellation, and structured events.
+//!
+//! Only the coordinator owns pending queues. A worker returns its children in
+//! its result and never waits to submit work to its own queue. Completion is
+//! exactly “no pending work and no in-flight work”, not a timer or idle counter.
+
+use crate::{
+    backend::{Backend, Entry, EntryKind, Share, Target, local::LocalBackend},
+    config::ScanConfig,
+    error::{Error, Result},
+    queue::PendingQueue,
+    rules::{EvalConfig, FileContext, RuleError, RuleMatch, RuleSet, Triage},
+    sccm,
+};
+use futures::{StreamExt, stream::FuturesUnordered};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::{
+    collections::{BTreeMap, HashSet},
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::{Duration, Instant, SystemTime},
+};
+use tokio_util::sync::CancellationToken;
+
+/// Files up to this size that do not invoke `CheckForKeys` (KDF/PKCS#12) or
+/// backtracking regexes are classified inline without a `spawn_blocking` hop.
+const INLINE_CONTENT_THRESHOLD: usize = 32 * 1024;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Finding {
+    pub path: Target,
+    pub physical_path: Option<Target>,
+    pub size: u64,
+    #[serde(with = "crate::backend::system_time")]
+    pub modified: Option<SystemTime>,
+    pub readable: bool,
+    pub rule: RuleMatch,
+    pub copied_to: Option<PathBuf>,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ShareFinding {
+    pub path: Target,
+    pub remark: String,
+    pub listable: bool,
+    pub triage: Triage,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DirectoryFinding {
+    pub path: Target,
+    pub rule: RuleMatch,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ScanIssue {
+    pub path: Option<Target>,
+    pub operation: String,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ScanStatistics {
+    pub hosts: u64,
+    pub shares: u64,
+    pub directories: u64,
+    pub files: u64,
+    pub bytes_read: u64,
+    pub findings: u64,
+    pub errors: u64,
+    pub skipped: u64,
+    pub elapsed_ms: u64,
+    pub cancelled: bool,
+}
+impl ScanStatistics {
+    fn add(&mut self, other: &Self) {
+        self.hosts += other.hosts;
+        self.shares += other.shares;
+        self.directories += other.directories;
+        self.files += other.files;
+        self.bytes_read += other.bytes_read;
+        self.skipped += other.skipped;
+    }
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "event", content = "data", rename_all = "snake_case")]
+pub enum ScanEvent {
+    Finding(Finding),
+    Share(ShareFinding),
+    Directory(DirectoryFinding),
+    Error(ScanIssue),
+    Progress(ScanStatistics),
+    Finished(ScanStatistics),
+}
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ScanReport {
+    pub statistics: ScanStatistics,
+    pub findings: Vec<Finding>,
+    pub shares: Vec<ShareFinding>,
+    pub errors: Vec<ScanIssue>,
+}
+
+/// Explicit targets and optional host share discovery. DFS aliases map physical
+/// UNC paths to namespace paths and are used to avoid scanning replicas twice.
+#[derive(Debug, Clone, Default)]
+pub struct ScanPlan {
+    pub targets: Vec<Target>,
+    pub hosts: Vec<String>,
+    pub dfs_aliases: BTreeMap<String, String>,
+}
+
+#[derive(Clone)]
+pub struct Scanner {
+    config: ScanConfig,
+    rules: Arc<RuleSet>,
+    backend: Arc<dyn Backend>,
+}
+impl Scanner {
+    pub fn new(config: ScanConfig) -> Result<Self> {
+        config.validate()?;
+        Ok(Self {
+            config,
+            rules: Arc::new(RuleSet::bundled().map_err(|e| Error::Rule(e.to_string()))?),
+            backend: Arc::new(LocalBackend),
+        })
+    }
+    pub fn with_backend(mut self, backend: Arc<dyn Backend>) -> Self {
+        self.backend = backend;
+        self
+    }
+    pub fn with_rules(mut self, rules: RuleSet) -> Self {
+        self.rules = Arc::new(rules);
+        self
+    }
+    pub fn config(&self) -> &ScanConfig {
+        &self.config
+    }
+    pub async fn scan(&self, targets: Vec<Target>) -> Result<ScanReport> {
+        self.scan_with_cancel(targets, CancellationToken::new(), |_| {})
+            .await
+    }
+    pub async fn scan_with_cancel<F>(
+        &self,
+        targets: Vec<Target>,
+        cancel: CancellationToken,
+        callback: F,
+    ) -> Result<ScanReport>
+    where
+        F: FnMut(ScanEvent) + Send,
+    {
+        self.scan_plan(
+            ScanPlan {
+                targets,
+                ..Default::default()
+            },
+            cancel,
+            callback,
+        )
+        .await
+    }
+
+    pub async fn scan_plan<F>(
+        &self,
+        plan: ScanPlan,
+        cancel: CancellationToken,
+        mut callback: F,
+    ) -> Result<ScanReport>
+    where
+        F: FnMut(ScanEvent) + Send,
+    {
+        self.config.validate()?;
+        let started = Instant::now();
+        let mut report = ScanReport::default();
+        if cancel.is_cancelled() {
+            report.statistics.cancelled = true;
+            callback(ScanEvent::Finished(report.statistics.clone()));
+            return Ok(report);
+        }
+        let copy_root = if self.config.snaffle {
+            let base = self.config.snaffle_path.as_ref().ok_or_else(|| {
+                Error::Config("SnafflePath required when Snaffle is enabled".into())
+            })?;
+            tokio::fs::create_dir_all(base).await?;
+            Some(
+                tempfile::Builder::new()
+                    .prefix("rustsnaff-")
+                    .tempdir_in(tokio::fs::canonicalize(base).await?)?
+                    .keep(),
+            )
+        } else {
+            None
+        };
+        let exclude_copy = if let Some(base) = self
+            .config
+            .snaffle_path
+            .as_ref()
+            .filter(|_| self.config.snaffle)
+        {
+            Some(tokio::fs::canonicalize(base).await?)
+        } else {
+            None
+        };
+        let excluded_paths = self
+            .config
+            .excluded_paths
+            .iter()
+            .map(|path| normalize_local(path))
+            .collect::<Result<Vec<_>>>()?;
+        let cpu_count = std::thread::available_parallelism()
+            .map(usize::from)
+            .unwrap_or(1)
+            .min(self.config.max_threads);
+        let fast_metadata = self.rules.is_fast_metadata();
+        let context = Arc::new(WorkerContext {
+            config: self.config.clone(),
+            rules: self.rules.clone(),
+            backend: self.backend.clone(),
+            copy_root,
+            exclude_copy,
+            excluded_paths,
+            cancel: cancel.clone(),
+            classifiers: Arc::new(tokio::sync::Semaphore::new(cpu_count)),
+        });
+        let disk = self.config.max_pending_disk_bytes;
+        let mut queues = [
+            PendingQueue::new(self.config.max_share_queue, disk),
+            PendingQueue::new(self.config.max_tree_queue, disk),
+            PendingQueue::new(self.config.max_file_queue, disk),
+        ];
+        let mut seen: HashSet<WorkKey> = HashSet::new();
+        for host in plan.hosts {
+            enqueue(&mut queues, &mut seen, Work::Host { host })?;
+        }
+        for mut target in plan.targets {
+            if let Target::Local(path) = &target {
+                // Canonicalize the parent only: following a root symlink would
+                // defeat the explicit no-symlink traversal policy.
+                let absolute = normalize_local(path)?;
+                target = Target::Local(absolute);
+            }
+            enqueue(
+                &mut queues,
+                &mut seen,
+                Work::Inspect {
+                    target,
+                    depth: 0,
+                    library: None,
+                    logical: None,
+                },
+            )?;
+        }
+        let mut tasks = FuturesUnordered::new();
+        let mut active = [0usize; 3];
+        let caps = [
+            self.config.share_threads,
+            self.config.tree_threads,
+            self.config.file_threads,
+        ]
+        .map(|n| {
+            if n == 0 {
+                self.config.max_threads
+            } else {
+                n.min(self.config.max_threads)
+            }
+        });
+        let mut next_stage = 0;
+        let mut replicas = HashSet::new();
+        let mut progress =
+            tokio::time::interval(Duration::from_secs(self.config.progress_interval_secs));
+        progress.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        progress.tick().await;
+        let op_duration = Duration::from_secs(self.config.operation_timeout_secs);
+        loop {
+            while tasks.len() < self.config.max_threads && !cancel.is_cancelled() {
+                let mut selected = None;
+                for offset in 0..3 {
+                    let stage = (next_stage + offset) % 3;
+                    if active[stage] < caps[stage] && !queues[stage].is_empty() {
+                        selected = Some(stage);
+                        break;
+                    }
+                }
+                let Some(stage) = selected else {
+                    break;
+                };
+                next_stage = (stage + 1) % 3;
+                let work = queues[stage].pop()?.expect("nonempty coordinator queue");
+                active[stage] += 1;
+                tasks.push(run_work(context.clone(), work, op_duration));
+            }
+            if cancel.is_cancelled() {
+                report.statistics.cancelled = true;
+                break;
+            }
+            if tasks.is_empty() {
+                debug_assert!(queues.iter().all(PendingQueue::is_empty));
+                break;
+            }
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => {
+                    report.statistics.cancelled = true;
+                    break;
+                },
+                completed = tasks.next() => {
+                    let (work, result) = completed.expect("nonempty in-flight set");
+                    active[work.stage()] -= 1;
+                    match result {
+                        Err(error) => emit(
+                            &mut report,
+                            &mut callback,
+                            ScanEvent::Error(ScanIssue {
+                                path: work.target().cloned(),
+                                operation: work.label(),
+                                message: error.to_string(),
+                            }),
+                            self.config.collect_findings,
+                        ),
+                        Ok(mut output) => {
+                            report.statistics.add(&output.statistics);
+                            if let Some(replica) = output.replica.take()
+                                && !replicas.insert(replica)
+                            {
+                                report.statistics.skipped += 1;
+                                continue;
+                            }
+                            for event in output.events {
+                                emit(&mut report, &mut callback, event, self.config.collect_findings);
+                            }
+                            for share in output.shares {
+                                let unwanted = !share.is_disk()
+                                    || ["ipc$", "print$"].iter().any(|x| share.name.eq_ignore_ascii_case(x))
+                                    || (share.name.eq_ignore_ascii_case("sysvol") && !self.config.scan_sysvol)
+                                    || (share.name.eq_ignore_ascii_case("netlogon") && !self.config.scan_netlogon);
+                                if unwanted {
+                                    report.statistics.skipped += 1;
+                                    continue;
+                                }
+                                let target = share.target();
+                                let alias = plan.dfs_aliases.get(&target.to_string().to_lowercase()).cloned();
+                                enqueue(&mut queues, &mut seen, Work::OpenShare { share, alias })?;
+                            }
+                            if !output.children.is_empty() {
+                                let inline_cfg = fast_metadata.then(|| context.eval_config(None));
+                                for child in output.children {
+                                    if let Some(cfg) = inline_cfg
+                                        && let Work::File { ref entry, ref logical } = child
+                                    {
+                                        if !seen.insert(child.key()) {
+                                            continue;
+                                        }
+                                        if let Target::Local(path) = &entry.target
+                                            && context
+                                                .excluded_paths
+                                                .iter()
+                                                .any(|excluded| path.starts_with(excluded))
+                                        {
+                                            report.statistics.skipped += 1;
+                                            continue;
+                                        }
+                                        let target = logical.as_ref().unwrap_or(&entry.target);
+                                        let path_cow = target.as_display_cow();
+                                        match context.rules.evaluate_file_with_config(
+                                            FileContext {
+                                                path: &path_cow,
+                                                size: entry.len,
+                                            },
+                                            None,
+                                            cfg,
+                                        ) {
+                                            Ok(ev) if ev.discarded => {
+                                                report.statistics.files += 1;
+                                                report.statistics.skipped += 1;
+                                                continue;
+                                            }
+                                            Ok(ev) if !ev.needs_content && ev.matches.is_empty() => {
+                                                report.statistics.files += 1;
+                                                continue;
+                                            }
+                                            Ok(_) => {
+                                                queues[2].push(child)?;
+                                                continue;
+                                            }
+                                            Err(RuleError::Cancelled) => {
+                                                report.statistics.cancelled = true;
+                                                break;
+                                            }
+                                            Err(e) => {
+                                                emit(
+                                                    &mut report,
+                                                    &mut callback,
+                                                    ScanEvent::Error(ScanIssue {
+                                                        path: Some(entry.target.clone()),
+                                                        operation: child.label(),
+                                                        message: Error::Rule(e.to_string()).to_string(),
+                                                    }),
+                                                    self.config.collect_findings,
+                                                );
+                                                continue;
+                                            }
+                                        }
+                                    }
+                                    enqueue(&mut queues, &mut seen, child)?;
+                                }
+                            }
+                        }
+                    }
+                },
+                _ = progress.tick() => {
+                    report.statistics.elapsed_ms = started.elapsed().as_millis().min(u64::MAX as u128) as u64;
+                    callback(ScanEvent::Progress(report.statistics.clone()));
+                }
+            }
+        }
+        // Dropping futures cancels network waits. Bounded CPU work checks the
+        // cancellation token and deadline between rules and KDF operations.
+        drop(tasks);
+        report.statistics.elapsed_ms = started.elapsed().as_millis().min(u64::MAX as u128) as u64;
+        callback(ScanEvent::Finished(report.statistics.clone()));
+        Ok(report)
+    }
+}
+
+async fn run_work(
+    context: Arc<WorkerContext>,
+    work: Work,
+    duration: Duration,
+) -> (Work, Result<WorkOutput>) {
+    let result = tokio::time::timeout(duration, execute(&context, &work))
+        .await
+        .unwrap_or_else(|_| Err(Error::Timeout(work.label())));
+    (work, result)
+}
+
+fn normalize_local(path: &Path) -> Result<PathBuf> {
+    let absolute = std::path::absolute(path)?;
+    if let (Some(parent), Some(name)) = (absolute.parent(), absolute.file_name())
+        && let Ok(parent) = std::fs::canonicalize(parent)
+    {
+        return Ok(parent.join(name));
+    }
+    Ok(absolute)
+}
+
+fn emit<F: FnMut(ScanEvent)>(
+    report: &mut ScanReport,
+    callback: &mut F,
+    event: ScanEvent,
+    collect: bool,
+) {
+    match &event {
+        ScanEvent::Finding(v) => {
+            report.statistics.findings += 1;
+            if collect {
+                report.findings.push(v.clone());
+            }
+        }
+        ScanEvent::Share(v) if collect => {
+            report.shares.push(v.clone());
+        }
+        ScanEvent::Error(v) => {
+            report.statistics.errors += 1;
+            if collect {
+                report.errors.push(v.clone());
+            }
+        }
+        _ => {}
+    }
+    callback(event)
+}
+
+/// Compact lossless deduplication key for `Target` (avoids hex-encoding and
+/// string formatting on every discovered file and directory).
+#[derive(PartialEq, Eq, Hash)]
+enum TargetKey {
+    #[cfg(unix)]
+    LocalUnix(Box<[u8]>),
+    #[cfg(windows)]
+    LocalWindows(Box<[u16]>),
+    #[cfg(not(any(unix, windows)))]
+    LocalOther(Box<str>),
+    Smb {
+        host: Box<str>,
+        share: Box<str>,
+        path: Box<str>,
+    },
+}
+
+impl TargetKey {
+    fn from_target(target: &Target) -> Self {
+        match target {
+            Target::Local(path) => {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::ffi::OsStrExt;
+                    Self::LocalUnix(path.as_os_str().as_bytes().into())
+                }
+                #[cfg(windows)]
+                {
+                    use std::os::windows::ffi::OsStrExt;
+                    let mut units = Vec::new();
+                    for scalar in char::decode_utf16(path.as_os_str().encode_wide()) {
+                        match scalar {
+                            Ok('/') | Ok('\\') => units.push(b'\\' as u16),
+                            Ok(ch) => {
+                                for lower in ch.to_lowercase() {
+                                    let mut buffer = [0u16; 2];
+                                    units.extend_from_slice(lower.encode_utf16(&mut buffer));
+                                }
+                            }
+                            Err(surrogate) => units.push(surrogate.unpaired_surrogate()),
+                        }
+                    }
+                    Self::LocalWindows(units.into_boxed_slice())
+                }
+                #[cfg(not(any(unix, windows)))]
+                {
+                    Self::LocalOther(path.display().to_string().into_boxed_str())
+                }
+            }
+            Target::Smb { host, share, path } => Self::Smb {
+                host: host.to_lowercase().into_boxed_str(),
+                share: share.to_lowercase().into_boxed_str(),
+                path: path.to_lowercase().into_boxed_str(),
+            },
+        }
+    }
+}
+
+#[derive(PartialEq, Eq, Hash)]
+enum WorkKey {
+    Host(Box<str>),
+    OpenShare(TargetKey),
+    Inspect(TargetKey, Option<TargetKey>),
+    Directory(TargetKey),
+    File(TargetKey, Option<TargetKey>),
+    SccmMetadata(TargetKey),
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+enum Work {
+    Host {
+        host: String,
+    },
+    OpenShare {
+        share: Share,
+        alias: Option<String>,
+    },
+    Inspect {
+        target: Target,
+        depth: usize,
+        library: Option<Target>,
+        logical: Option<Target>,
+    },
+    Directory {
+        entry: Entry,
+        depth: usize,
+        library: Option<Target>,
+    },
+    File {
+        entry: Entry,
+        logical: Option<Target>,
+    },
+    SccmMetadata {
+        entry: Entry,
+        library: Target,
+        depth: usize,
+    },
+}
+impl Work {
+    fn stage(&self) -> usize {
+        match self {
+            Self::Host { .. } | Self::OpenShare { .. } => 0,
+            Self::Inspect { .. } | Self::Directory { .. } => 1,
+            _ => 2,
+        }
+    }
+    fn target(&self) -> Option<&Target> {
+        match self {
+            Self::Inspect { target, .. } => Some(target),
+            Self::Directory { entry, .. }
+            | Self::File { entry, .. }
+            | Self::SccmMetadata { entry, .. } => Some(&entry.target),
+            _ => None,
+        }
+    }
+    fn label(&self) -> String {
+        match self {
+            Self::Host { host } => format!("enumerate shares on {host}"),
+            Self::OpenShare { share, .. } => format!("list {}", share.target()),
+            Self::Inspect { target, .. } => format!("stat {target}"),
+            Self::Directory { entry, .. } => format!("list {}", entry.target),
+            Self::File { entry, .. } => format!("scan {}", entry.target),
+            Self::SccmMetadata { entry, .. } => format!("resolve SCCM {}", entry.target),
+        }
+    }
+    fn key(&self) -> WorkKey {
+        match self {
+            Self::Host { host } => WorkKey::Host(host.to_lowercase().into_boxed_str()),
+            Self::OpenShare { share, .. } => WorkKey::OpenShare(TargetKey::Smb {
+                host: share.host.to_lowercase().into_boxed_str(),
+                share: share.name.to_lowercase().into_boxed_str(),
+                path: Box::from(""),
+            }),
+            Self::Inspect {
+                target, logical, ..
+            } => WorkKey::Inspect(
+                TargetKey::from_target(target),
+                logical.as_ref().map(TargetKey::from_target),
+            ),
+            Self::File { entry, logical } => WorkKey::File(
+                TargetKey::from_target(&entry.target),
+                logical.as_ref().map(TargetKey::from_target),
+            ),
+            Self::Directory { entry, .. } => {
+                WorkKey::Directory(TargetKey::from_target(&entry.target))
+            }
+            Self::SccmMetadata { entry, .. } => {
+                WorkKey::SccmMetadata(TargetKey::from_target(&entry.target))
+            }
+        }
+    }
+}
+fn enqueue(
+    queues: &mut [PendingQueue<Work>; 3],
+    seen: &mut HashSet<WorkKey>,
+    work: Work,
+) -> Result<()> {
+    if seen.insert(work.key()) {
+        queues[work.stage()].push(work)?;
+    }
+    Ok(())
+}
+#[derive(Default)]
+struct WorkOutput {
+    children: Vec<Work>,
+    shares: Vec<Share>,
+    events: Vec<ScanEvent>,
+    statistics: ScanStatistics,
+    replica: Option<String>,
+}
+struct WorkerContext {
+    config: ScanConfig,
+    rules: Arc<RuleSet>,
+    backend: Arc<dyn Backend>,
+    copy_root: Option<PathBuf>,
+    exclude_copy: Option<PathBuf>,
+    excluded_paths: Vec<PathBuf>,
+    cancel: CancellationToken,
+    classifiers: Arc<tokio::sync::Semaphore>,
+}
+impl WorkerContext {
+    #[inline]
+    fn eval_config(&self, deadline: Option<Instant>) -> EvalConfig<'_> {
+        EvalConfig {
+            interest_level: self.config.interest_level,
+            max_content_size: self.config.max_size_to_grep,
+            context_bytes: self.config.match_context_bytes,
+            cert_passwords: &self.config.cert_passwords,
+            cancellation: Some(&self.cancel),
+            deadline,
+        }
+    }
+
+    #[inline]
+    fn operation_deadline(&self) -> Option<Instant> {
+        Instant::now().checked_add(Duration::from_secs(self.config.operation_timeout_secs))
+    }
+}
+fn add_entry(
+    out: &mut WorkOutput,
+    entry: Entry,
+    depth: usize,
+    library: Option<Target>,
+    logical: Option<Target>,
+) {
+    match entry.kind {
+        EntryKind::Directory => out.children.push(Work::Directory {
+            entry,
+            depth,
+            library,
+        }),
+        EntryKind::File => {
+            if let Some(library) = library {
+                out.children.push(Work::SccmMetadata {
+                    entry,
+                    library,
+                    depth,
+                })
+            } else {
+                out.children.push(Work::File { entry, logical })
+            }
+        }
+        _ => out.statistics.skipped += 1,
+    }
+}
+async fn execute(ctx: &Arc<WorkerContext>, work: &Work) -> Result<WorkOutput> {
+    let mut out = WorkOutput::default();
+    if let Some(Target::Local(path)) = work.target()
+        && ctx
+            .excluded_paths
+            .iter()
+            .any(|excluded| path.starts_with(excluded))
+    {
+        out.statistics.skipped = 1;
+        return Ok(out);
+    }
+    match work {
+        Work::Host { host } => {
+            out.statistics.hosts = 1;
+            out.shares = ctx.backend.shares(host).await?;
+        }
+        Work::OpenShare { share, alias } => {
+            out.statistics.shares = 1;
+            let target = share.target();
+            let replica = ["sysvol", "netlogon"]
+                .iter()
+                .find(|name| share.name.eq_ignore_ascii_case(name))
+                .map(|s| s.to_string());
+            let eval_cfg = ctx.eval_config(ctx.operation_deadline());
+            let target_str = target.as_display_cow();
+            let evaluation = ctx
+                .rules
+                .evaluate_share_with_config(&target_str, eval_cfg)
+                .map_err(|e| Error::Rule(e.to_string()))?;
+            if evaluation.discarded && replica.is_none() {
+                out.statistics.skipped += 1;
+                return Ok(out);
+            }
+            match ctx.backend.list_dir(&target).await {
+                Ok(listing) => {
+                    for issue in listing.issues {
+                        out.events.push(ScanEvent::Error(ScanIssue {
+                            path: Some(issue.target),
+                            operation: "list share entry".into(),
+                            message: issue.message,
+                        }));
+                    }
+                    out.replica = replica
+                        .or_else(|| alias.as_ref().map(|v| format!("dfs:{}", v.to_lowercase())));
+                    let triage = evaluation
+                        .matches
+                        .first()
+                        .map(|m| m.triage)
+                        .unwrap_or(Triage::Green);
+                    out.events.push(ScanEvent::Share(ShareFinding {
+                        path: target.clone(),
+                        remark: share.remark.clone(),
+                        listable: true,
+                        triage,
+                    }));
+                    if ctx.config.scan_found_shares {
+                        if sccm::is_content_library(&target) {
+                            out.children.push(Work::Inspect {
+                                target: sccm::data_library_root(&target).unwrap(),
+                                depth: 0,
+                                library: Some(target),
+                                logical: None,
+                            });
+                        } else {
+                            out.statistics.directories = 1;
+                            out.children.reserve(listing.entries.len());
+                            for entry in listing.entries {
+                                add_entry(&mut out, entry, 1, None, None);
+                            }
+                        }
+                    }
+                }
+                Err(e) => {
+                    if ctx.config.log_denied_shares {
+                        out.events.push(ScanEvent::Share(ShareFinding {
+                            path: target.clone(),
+                            remark: share.remark.clone(),
+                            listable: false,
+                            triage: Triage::Gray,
+                        }));
+                    }
+                    out.events.push(ScanEvent::Error(ScanIssue {
+                        path: Some(target),
+                        operation: "list share".into(),
+                        message: e.to_string(),
+                    }));
+                }
+            }
+        }
+        Work::Inspect {
+            target,
+            depth,
+            library,
+            logical,
+        } => {
+            let entry = ctx.backend.metadata(target).await?;
+            add_entry(&mut out, entry, *depth, library.clone(), logical.clone());
+        }
+        Work::Directory {
+            entry,
+            depth,
+            library,
+        } => {
+            if ctx.config.max_depth > 0 && *depth > ctx.config.max_depth {
+                out.statistics.skipped += 1;
+                return Ok(out);
+            }
+            if let (Some(excluded), Target::Local(path)) = (&ctx.exclude_copy, &entry.target)
+                && path.starts_with(excluded)
+            {
+                out.statistics.skipped += 1;
+                return Ok(out);
+            }
+            let eval_cfg = ctx.eval_config(ctx.operation_deadline());
+            let dir_str = entry.target.as_display_cow();
+            let evaluation = ctx
+                .rules
+                .evaluate_directory_with_config(&dir_str, eval_cfg)
+                .map_err(|e| Error::Rule(e.to_string()))?;
+            if evaluation.discarded {
+                out.statistics.skipped += 1;
+                return Ok(out);
+            }
+            for rule in evaluation.matches {
+                out.events.push(ScanEvent::Directory(DirectoryFinding {
+                    path: entry.target.clone(),
+                    rule,
+                }));
+            }
+            if library.is_none() && sccm::is_content_library(&entry.target) {
+                out.children.push(Work::Inspect {
+                    target: sccm::data_library_root(&entry.target).unwrap(),
+                    depth: *depth,
+                    library: Some(entry.target.clone()),
+                    logical: None,
+                });
+            } else {
+                let listing = ctx.backend.list_dir(&entry.target).await?;
+                out.statistics.directories = 1;
+                for issue in listing.issues {
+                    out.events.push(ScanEvent::Error(ScanIssue {
+                        path: Some(issue.target),
+                        operation: "list directory entry".into(),
+                        message: issue.message,
+                    }));
+                }
+                out.children.reserve(listing.entries.len());
+                for entry in listing.entries {
+                    add_entry(&mut out, entry, depth + 1, library.clone(), None);
+                }
+            }
+        }
+        Work::SccmMetadata {
+            entry,
+            library,
+            depth,
+        } => {
+            if !entry.target.file_name_ends_with_ascii_ci(".ini") {
+                out.statistics.skipped += 1;
+                return Ok(out);
+            }
+            let bytes = ctx
+                .backend
+                .read_file(&entry.target, sccm::MAX_METADATA_BYTES)
+                .await?;
+            out.statistics.bytes_read = bytes.len() as u64;
+            if let Some(mapping) =
+                sccm::resolve_content_library_entry(library, &entry.target, &bytes)
+                    .map_err(|e| Error::Backend(e.to_string()))?
+            {
+                out.children.push(Work::Inspect {
+                    target: mapping.physical,
+                    depth: *depth,
+                    library: None,
+                    logical: Some(mapping.logical),
+                });
+            }
+        }
+        Work::File { entry, logical } => scan_file(ctx, entry, logical.as_ref(), &mut out).await?,
+    }
+    Ok(out)
+}
+
+async fn scan_file(
+    ctx: &Arc<WorkerContext>,
+    entry: &Entry,
+    logical: Option<&Target>,
+    out: &mut WorkOutput,
+) -> Result<()> {
+    out.statistics.files = 1;
+    let target = logical.unwrap_or(&entry.target);
+    let path_cow = target.as_display_cow();
+    let deadline = ctx.operation_deadline();
+    let eval_cfg = ctx.eval_config(deadline);
+    let (mut evaluation, needs_keys) = ctx
+        .rules
+        .evaluate_file_detailed(
+            FileContext {
+                path: &path_cow,
+                size: entry.len,
+            },
+            None,
+            eval_cfg,
+        )
+        .map_err(|e| Error::Rule(e.to_string()))?;
+    if evaluation.discarded {
+        out.statistics.skipped += 1;
+        return Ok(());
+    }
+    let mut content = None;
+    if evaluation.needs_content && entry.len <= ctx.config.max_size_to_grep {
+        match ctx
+            .backend
+            .read_file(&entry.target, ctx.config.max_size_to_grep)
+            .await
+        {
+            Ok(bytes) => {
+                out.statistics.bytes_read += bytes.len() as u64;
+                let heavy = needs_keys
+                    || bytes.len() > INLINE_CONTENT_THRESHOLD
+                    || ctx.rules.has_fancy_content();
+                if heavy {
+                    let permit = ctx
+                        .classifiers
+                        .clone()
+                        .acquire_owned()
+                        .await
+                        .map_err(|e| Error::Backend(e.to_string()))?;
+                    let ctx_owned = ctx.clone();
+                    let path_owned = path_cow.into_owned();
+                    let (result, bytes) = tokio::task::spawn_blocking(move || {
+                        let _permit = permit;
+                        let cfg = ctx_owned.eval_config(deadline);
+                        let result = ctx_owned.rules.evaluate_file_with_config(
+                            FileContext {
+                                path: &path_owned,
+                                size: bytes.len() as u64,
+                            },
+                            Some(&bytes),
+                            cfg,
+                        );
+                        (result, bytes)
+                    })
+                    .await
+                    .map_err(|e| Error::Rule(format!("classifier task failed: {e}")))?;
+                    evaluation = result.map_err(|e| Error::Rule(e.to_string()))?;
+                    content = Some(bytes);
+                } else {
+                    evaluation = ctx
+                        .rules
+                        .evaluate_file_with_config(
+                            FileContext {
+                                path: &path_cow,
+                                size: bytes.len() as u64,
+                            },
+                            Some(&bytes),
+                            eval_cfg,
+                        )
+                        .map_err(|e| Error::Rule(e.to_string()))?;
+                    content = Some(bytes);
+                }
+            }
+            Err(e) => out.events.push(ScanEvent::Error(ScanIssue {
+                path: Some(entry.target.clone()),
+                operation: "read content".into(),
+                message: e.to_string(),
+            })),
+        }
+    }
+    if evaluation.discarded || evaluation.matches.is_empty() {
+        return Ok(());
+    }
+    let readable = if content.is_some() {
+        true
+    } else {
+        match ctx.backend.can_read(&entry.target).await {
+            Ok(value) => value,
+            Err(e) => {
+                out.events.push(ScanEvent::Error(ScanIssue {
+                    path: Some(entry.target.clone()),
+                    operation: "probe file read access".into(),
+                    message: e.to_string(),
+                }));
+                false
+            }
+        }
+    };
+    if !readable {
+        out.statistics.skipped += 1;
+        return Ok(());
+    }
+    let mut copied_to = None;
+    if let Some(copy_root) = &ctx.copy_root
+        && readable
+        && entry.len <= ctx.config.max_size_to_snaffle
+    {
+        let bytes = match content {
+            Some(bytes) if bytes.len() as u64 <= ctx.config.max_size_to_snaffle => Ok(bytes),
+            _ => {
+                let result = ctx
+                    .backend
+                    .read_file(&entry.target, ctx.config.max_size_to_snaffle)
+                    .await;
+                if let Ok(bytes) = &result {
+                    out.statistics.bytes_read += bytes.len() as u64;
+                }
+                result
+            }
+        };
+        match bytes {
+            Ok(bytes) => match write_copy(copy_root, target, &bytes).await {
+                Ok(path) => copied_to = Some(path),
+                Err(e) => out.events.push(ScanEvent::Error(ScanIssue {
+                    path: Some(target.clone()),
+                    operation: "copy finding".into(),
+                    message: e.to_string(),
+                })),
+            },
+            Err(e) => out.events.push(ScanEvent::Error(ScanIssue {
+                path: Some(entry.target.clone()),
+                operation: "read for copy".into(),
+                message: e.to_string(),
+            })),
+        }
+    }
+    for rule in evaluation.matches {
+        out.events.push(ScanEvent::Finding(Finding {
+            path: target.clone(),
+            physical_path: logical.map(|_| entry.target.clone()),
+            size: entry.len,
+            modified: entry.modified,
+            readable,
+            rule,
+            copied_to: copied_to.clone(),
+        }));
+    }
+    Ok(())
+}
+
+async fn write_copy(root: &Path, target: &Target, bytes: &[u8]) -> Result<PathBuf> {
+    use tokio::io::AsyncWriteExt;
+    let source = target.identity();
+    let digest = hex::encode(Sha256::digest(source.as_bytes()));
+    let directory = root
+        .join(match target {
+            Target::Local(_) => "local",
+            _ => "smb",
+        })
+        .join(&digest[..32]);
+    tokio::fs::create_dir_all(&directory).await?;
+    let name = safe_component(&target.file_name());
+    let destination = directory.join(name);
+    // A cancelled write drops the temporary file, never exposing partial output.
+    let temporary = tempfile::NamedTempFile::new_in(&directory)?;
+    let mut file = tokio::fs::File::from_std(temporary.reopen()?);
+    file.write_all(bytes).await?;
+    file.flush().await?;
+    drop(file);
+    temporary
+        .persist_noclobber(&destination)
+        .map_err(|e| Error::Io(e.error))?;
+    Ok(destination)
+}
+fn safe_component(name: &str) -> String {
+    let mut value = String::from("file-");
+    for b in name.bytes().take(80) {
+        if b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-') {
+            value.push(b as char);
+        } else {
+            value.push_str(&format!("%{b:02X}"));
+        }
+    }
+    value.trim_end_matches('.').to_string()
+}

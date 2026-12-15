@@ -1,0 +1,16 @@
+RustSnaff
+
+This project is distributed under the GNU General Public License version 3.
+The complete license text is in LICENSE. Cargo identifies the package as
+GPL-3.0-only.
+
+The default rules and functional port derive from SnaffCon/Snaffler at commit
+50ed78372b2cdf6df5a61cfdf6fd49c0d575331f:
+https://github.com/SnaffCon/Snaffler
+
+Credit for the original Snaffler and SnaffRules project belongs to SnaffCon,
+Mike Loss (l0ss), Sh3r4, and contributors. The rule files are retained verbatim
+and their GPL text is preserved in rules/LICENSE.
+
+Vendored third-party libraries retain their own license terms and notices.
+See THIRD_PARTY.md and the LICENSE files within each vendor directory.

@@ -1,0 +1,558 @@
+#[path = "smb_rpc.rs"]
+mod rpc;
+// Native SMB2/3 backend, including share enumeration over the srvsvc named pipe.
+
+use super::{Backend, DirectoryIssue, DirectoryListing, Entry, EntryKind, Share, Target};
+use crate::{
+    auth::{AuthConfig, AuthMode},
+    error::{Error, Result},
+};
+use async_trait::async_trait;
+use futures::StreamExt;
+use smb::{
+    Client, ClientConfig, ConnectionConfig, CreateOptions, Directory, FileAccessMask,
+    FileCreateArgs, FileDirectoryInformation, GetLen, ReadAt, Resource, ResourceHandle, UncPath,
+};
+use std::{
+    collections::HashMap,
+    sync::Arc,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+use tokio::sync::{OnceCell, RwLock};
+
+#[derive(Debug, Clone)]
+pub struct SmbOptions {
+    pub port: u16,
+    pub timeout: Duration,
+    pub require_encryption: bool,
+    pub allow_unsigned_guest: bool,
+}
+impl Default for SmbOptions {
+    fn default() -> Self {
+        Self {
+            port: 445,
+            timeout: Duration::from_secs(30),
+            require_encryption: false,
+            allow_unsigned_guest: false,
+        }
+    }
+}
+
+struct HostClient {
+    client: Arc<Client>,
+    /// Per-share initialization cells so connecting to one share never blocks
+    /// concurrent operations on other already-connected shares on the same host.
+    shares: RwLock<HashMap<String, Arc<OnceCell<()>>>>,
+}
+
+/// Fast ASCII-lowercase lookup helper for `HashMap<String, V>` avoiding heap
+/// allocation on the common read-lock path.
+fn get_ascii_ci<'a, V>(map: &'a HashMap<String, V>, key: &str) -> Option<&'a V> {
+    if key.is_ascii() && key.len() <= 128 {
+        let mut buf = [0u8; 128];
+        for (dst, &src) in buf[..key.len()].iter_mut().zip(key.as_bytes()) {
+            *dst = src.to_ascii_lowercase();
+        }
+        // SAFETY: input is verified ASCII and to_ascii_lowercase preserves ASCII.
+        let lower = unsafe { std::str::from_utf8_unchecked(&buf[..key.len()]) };
+        map.get(lower)
+    } else {
+        map.get(&key.to_lowercase())
+    }
+}
+
+/// A reusable asynchronous backend. File reads and directory enumerations use
+/// independent handles and run concurrently; authentication is serialized only
+/// per-share while a new share is connected. No scan worker waits for a child
+/// work queue.
+pub struct SmbBackend {
+    auth: AuthConfig,
+    options: SmbOptions,
+    config: OnceCell<ClientConfig>,
+    hosts: RwLock<HashMap<String, Arc<HostClient>>>,
+}
+
+impl std::fmt::Debug for SmbBackend {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SmbBackend")
+            .field("auth", &self.auth)
+            .field("options", &self.options)
+            .finish_non_exhaustive()
+    }
+}
+
+impl SmbBackend {
+    pub fn new(auth: AuthConfig, options: SmbOptions) -> Result<Self> {
+        auth.validate()?;
+        if options.timeout.is_zero() || options.port == 0 {
+            return Err(Error::Config("SMB timeout and port must be nonzero".into()));
+        }
+        Ok(Self {
+            auth,
+            options,
+            config: OnceCell::new(),
+            hosts: RwLock::new(HashMap::new()),
+        })
+    }
+
+    async fn host(&self, host: &str) -> Result<Arc<HostClient>> {
+        if host.is_empty() || host.contains(['\\', '/', '\0']) {
+            return Err(Error::Config("invalid SMB host".into()));
+        }
+        // Fast read-lock path for already-known hosts.
+        {
+            let hosts = self.hosts.read().await;
+            if let Some(existing) = get_ascii_ci(&hosts, host) {
+                return Ok(existing.clone());
+            }
+        }
+        let config = self
+            .config
+            .get_or_try_init(|| async {
+                let connection = ConnectionConfig {
+                    port: Some(self.options.port),
+                    timeout: Some(self.options.timeout),
+                    credentials: Some(self.auth.credentials()?),
+                    negotiate_config: Some(self.auth.negotiate_config()?),
+                    encryption_mode: if self.options.require_encryption {
+                        smb::connection::EncryptionMode::Required
+                    } else {
+                        smb::connection::EncryptionMode::Allowed
+                    },
+                    allow_unsigned_guest_access: self.options.allow_unsigned_guest,
+                    client_name: Some("rustsnaff".into()),
+                    smb2_only_negotiate: true,
+                    credits_backlog: Some(512),
+                    ..Default::default()
+                };
+                Ok::<_, Error>(ClientConfig {
+                    connection,
+                    ..Default::default()
+                })
+            })
+            .await?;
+        let mut hosts = self.hosts.write().await;
+        Ok(hosts
+            .entry(host.to_lowercase())
+            .or_insert_with(|| {
+                Arc::new(HostClient {
+                    client: Arc::new(Client::new(config.clone())),
+                    shares: RwLock::new(HashMap::new()),
+                })
+            })
+            .clone())
+    }
+
+    async fn connect(&self, target: &Target) -> Result<(Arc<Client>, UncPath)> {
+        let Target::Smb { host, share, path } = target else {
+            return Err(Error::Backend("SMB backend requires an SMB target".into()));
+        };
+        let unc = UncPath::new(host)
+            .and_then(|p| p.with_share(share))
+            .map_err(smb_error)?
+            .with_path(path);
+        let host_client = self.host(host).await?;
+
+        // Fast read-lock path: share already has an initialized OnceCell.
+        let cell = {
+            let shares = host_client.shares.read().await;
+            if let Some(existing) = get_ascii_ci(&shares, share) {
+                if existing.initialized() {
+                    return Ok((host_client.client.clone(), unc));
+                }
+                existing.clone()
+            } else {
+                drop(shares);
+                let mut shares = host_client.shares.write().await;
+                shares
+                    .entry(share.to_lowercase())
+                    .or_insert_with(|| Arc::new(OnceCell::new()))
+                    .clone()
+            }
+        };
+
+        cell.get_or_try_init(|| async {
+            // Real credentials live in the per-client configuration, shared by
+            // DFS referral connections too. This dummy identity supplies only a
+            // display name to the upstream password-shaped compatibility API.
+            let username =
+                self.auth
+                    .username
+                    .as_deref()
+                    .unwrap_or(if self.auth.mode == AuthMode::Anonymous {
+                        ""
+                    } else {
+                        "rustsnaff-cache"
+                    });
+            host_client
+                .client
+                .share_connect(&unc, username, String::new())
+                .await
+                .map_err(smb_error)?;
+            Ok::<_, Error>(())
+        })
+        .await?;
+
+        Ok((host_client.client.clone(), unc))
+    }
+
+    async fn bounded<T>(
+        &self,
+        target: impl std::fmt::Display,
+        future: impl std::future::Future<Output = Result<T>>,
+    ) -> Result<T> {
+        tokio::time::timeout(self.options.timeout, future)
+            .await
+            .map_err(|_| Error::Timeout(format!("SMB operation on {target}")))?
+    }
+
+    /// Close sessions and transports. Call after outstanding backend operations
+    /// complete when embedding the scanner in a long-running process.
+    pub async fn close(&self) -> Result<()> {
+        let hosts = {
+            let mut hosts = self.hosts.write().await;
+            std::mem::take(&mut *hosts)
+        };
+        // Detached cleanup tasks keep their finite deadline if the caller
+        // cancels close(). Draining the map makes a repeated close idempotent.
+        let mut tasks = futures::stream::FuturesUnordered::new();
+        for (name, host) in hosts {
+            let deadline = self.options.timeout;
+            tasks.push(tokio::spawn(async move {
+                tokio::time::timeout(deadline, host.client.close())
+                    .await
+                    .map_err(|_| Error::Timeout(format!("SMB shutdown on {name}")))?
+                    .map_err(smb_error)
+            }));
+        }
+        let mut first_error = None;
+        while let Some(result) = tasks.next().await {
+            let result = result
+                .map_err(|e| Error::Backend(format!("SMB shutdown task failed: {e}")))
+                .and_then(|r| r);
+            if let Err(error) = result
+                && first_error.is_none()
+            {
+                first_error = Some(error);
+            }
+        }
+        if let Some(error) = first_error {
+            return Err(error);
+        }
+        Ok(())
+    }
+}
+
+fn smb_error(error: smb::Error) -> Error {
+    Error::Backend(format!("SMB: {error}"))
+}
+fn handle(resource: &Resource) -> &ResourceHandle {
+    match resource {
+        Resource::File(f) => f.handle(),
+        Resource::Directory(d) => d.handle(),
+        Resource::Pipe(p) => p.handle(),
+    }
+}
+fn target_from_unc(unc: &UncPath) -> Result<Target> {
+    Target::smb(
+        unc.server(),
+        unc.share().unwrap_or_default(),
+        unc.path().unwrap_or_default(),
+    )
+}
+fn modified(nanos: i128) -> Option<SystemTime> {
+    let absolute = nanos.unsigned_abs();
+    let secs = u64::try_from(absolute / 1_000_000_000).ok()?;
+    let duration = Duration::new(secs, (absolute % 1_000_000_000) as u32);
+    if nanos >= 0 {
+        UNIX_EPOCH.checked_add(duration)
+    } else {
+        UNIX_EPOCH.checked_sub(duration)
+    }
+}
+
+#[async_trait]
+impl Backend for SmbBackend {
+    async fn metadata(&self, target: &Target) -> Result<Entry> {
+        self.bounded(target, async {
+            let (client, path) = self.connect(target).await?;
+            let args = FileCreateArgs::make_open_existing(
+                FileAccessMask::new().with_file_read_attributes(true),
+            )
+            .with_options(CreateOptions::new().with_open_reparse_point(true));
+            let (mut resource, mut physical) = client
+                .create_file_resolved(&path, &args)
+                .await
+                .map_err(smb_error)?;
+            // Use attributes and timestamps returned directly in the SMB2
+            // CREATE response, avoiding an extra QUERY_INFO round-trip.
+            if handle(&resource).file_attributes().reparse_point()
+                && client
+                    .get_tree(&physical)
+                    .await
+                    .map_err(smb_error)?
+                    .is_dfs_root()
+                    .map_err(smb_error)?
+            {
+                let directory_args = args.clone().with_options(
+                    CreateOptions::new()
+                        .with_directory_file(true)
+                        .with_open_reparse_point(true),
+                );
+                if let Ok((directory, resolved)) = client
+                    .create_file_resolved(&physical, &directory_args)
+                    .await
+                {
+                    if directory.is_dir() && resolved != physical {
+                        handle(&resource).close().await.map_err(smb_error)?;
+                        resource = directory;
+                        physical = resolved;
+                    } else {
+                        handle(&directory).close().await.map_err(smb_error)?;
+                    }
+                }
+            }
+            let h = handle(&resource);
+            let kind = if h.file_attributes().reparse_point() {
+                EntryKind::Symlink
+            } else if resource.is_dir() {
+                EntryKind::Directory
+            } else if resource.is_file() {
+                EntryKind::File
+            } else {
+                EntryKind::Other
+            };
+            let len = if let Resource::File(file) = &resource {
+                file.get_len().await.map_err(smb_error)?
+            } else {
+                0
+            };
+            let entry = Entry {
+                target: target_from_unc(&physical)?,
+                kind,
+                len,
+                modified: modified(h.modified().assume_utc().unix_timestamp_nanos()),
+            };
+            h.close().await.map_err(smb_error)?;
+            Ok(entry)
+        })
+        .await
+    }
+
+    async fn read_dir(&self, target: &Target) -> Result<Vec<Entry>> {
+        let listing = self.list_dir(target).await?;
+        if let Some(issue) = listing.issues.first() {
+            return Err(Error::Backend(issue.message.clone()));
+        }
+        Ok(listing.entries)
+    }
+
+    async fn list_dir(&self, target: &Target) -> Result<DirectoryListing> {
+        self.bounded(target, async {
+            let (client, path) = self.connect(target).await?;
+            let directory_args = FileCreateArgs::make_list_dir().with_options(
+                CreateOptions::new()
+                    .with_directory_file(true)
+                    .with_open_reparse_point(true),
+            );
+            let (resource, resolved_path) = client
+                .create_file_resolved(&path, &directory_args)
+                .await
+                .map_err(smb_error)?;
+            let physical_target = target_from_unc(&resolved_path)?;
+            let is_dfs_root = client
+                .get_tree(&resolved_path)
+                .await
+                .map_err(smb_error)?
+                .is_dfs_root()
+                .map_err(smb_error)?;
+            let Resource::Directory(directory) = resource else {
+                return Err(Error::Backend(format!("{target} is not a directory")));
+            };
+            let directory = Arc::new(directory);
+            let query_buf_size = directory.max_transact_size().clamp(64 * 1024, 1024 * 1024);
+            let mut stream = Directory::query_with_options::<FileDirectoryInformation>(
+                &directory,
+                "*",
+                query_buf_size,
+            )
+            .await
+            .map_err(smb_error)?;
+            let mut listing = DirectoryListing::default();
+            while let Some(item) = stream.next().await {
+                let item = match item {
+                    Ok(item) => item,
+                    Err(error) => {
+                        listing.issues.push(DirectoryIssue {
+                            target: target.clone(),
+                            message: smb_error(error).to_string(),
+                        });
+                        break;
+                    }
+                };
+                let name = item.file_name.to_string();
+                if name == "." || name == ".." {
+                    continue;
+                }
+                let mut child = match physical_target.join(&name) {
+                    Ok(child) => child,
+                    Err(error) => {
+                        listing.issues.push(DirectoryIssue {
+                            target: target.clone(),
+                            message: error.to_string(),
+                        });
+                        continue;
+                    }
+                };
+                let mut kind = if item.file_attributes.reparse_point() {
+                    EntryKind::Symlink
+                } else if item.file_attributes.directory() {
+                    EntryKind::Directory
+                } else {
+                    EntryKind::File
+                };
+                if kind == EntryKind::Symlink && is_dfs_root {
+                    let link = resolved_path.clone().with_add_path(&name);
+                    // No-follow remains set throughout. Only a positive DFS
+                    // referral can change this UNC to a physical directory.
+                    if let Ok((resource, physical)) =
+                        client.create_file_resolved(&link, &directory_args).await
+                    {
+                        if resource.is_dir() && physical != link {
+                            child = target_from_unc(&physical)?;
+                            kind = EntryKind::Directory;
+                        }
+                        if let Err(error) = handle(&resource).close().await {
+                            listing.issues.push(DirectoryIssue {
+                                target: child.clone(),
+                                message: smb_error(error).to_string(),
+                            });
+                        }
+                    }
+                }
+                listing.entries.push(Entry {
+                    target: child,
+                    kind,
+                    len: item.end_of_file,
+                    modified: modified(
+                        item.last_write_time
+                            .date_time()
+                            .assume_utc()
+                            .unix_timestamp_nanos(),
+                    ),
+                });
+            }
+            drop(stream);
+            if let Err(error) = directory.close().await {
+                listing.issues.push(DirectoryIssue {
+                    target: target.clone(),
+                    message: smb_error(error).to_string(),
+                });
+            }
+            Ok(listing)
+        })
+        .await
+    }
+
+    async fn read_file(&self, target: &Target, max_bytes: u64) -> Result<Vec<u8>> {
+        self.bounded(target, async {
+            let (client, path) = self.connect(target).await?;
+            let args = FileCreateArgs::make_open_existing(
+                FileAccessMask::new()
+                    .with_file_read_data(true)
+                    .with_file_read_attributes(true),
+            )
+            .with_options(
+                CreateOptions::new()
+                    .with_non_directory_file(true)
+                    .with_open_reparse_point(true),
+            );
+            let resource = client.create_file(&path, &args).await.map_err(smb_error)?;
+            let Resource::File(file) = resource else {
+                return Err(Error::Backend(format!("{target} is not a file")));
+            };
+            let len = file.get_len().await.map_err(smb_error)?;
+            if len > max_bytes {
+                return Err(Error::Limit(format!(
+                    "{target} exceeds read limit of {max_bytes} bytes"
+                )));
+            }
+            let max_chunk = (file.max_read_size() as usize).clamp(64 * 1024, 1024 * 1024);
+            let initial_cap = usize::try_from(len.min(max_bytes).min(1024 * 1024)).unwrap_or(0);
+            let mut bytes = Vec::with_capacity(initial_cap);
+            // Read directly into `bytes` using up to the server's negotiated
+            // multi-credit max_read_size (capped at 1 MiB).
+            loop {
+                let offset = bytes.len();
+                let remaining = max_bytes
+                    .saturating_sub(offset as u64)
+                    .saturating_add(1)
+                    .min(max_chunk as u64) as usize;
+                bytes.resize(offset + remaining, 0);
+                let read = file
+                    .read_at(&mut bytes[offset..offset + remaining], offset as u64)
+                    .await
+                    .map_err(smb_error)?;
+                bytes.truncate(offset + read);
+                if read == 0 {
+                    break;
+                }
+                if bytes.len() as u64 > max_bytes {
+                    return Err(Error::Limit(format!(
+                        "{target} grew beyond read limit of {max_bytes} bytes"
+                    )));
+                }
+                // On regular disk files, a short read that already satisfies
+                // the reported file length indicates EOF without an extra RTT.
+                if read < remaining && bytes.len() as u64 >= len {
+                    break;
+                }
+            }
+            file.close().await.map_err(smb_error)?;
+            Ok(bytes)
+        })
+        .await
+    }
+
+    async fn can_read(&self, target: &Target) -> Result<bool> {
+        self.bounded(target, async {
+            let (client, path) = self.connect(target).await?;
+            let args =
+                FileCreateArgs::make_open_existing(FileAccessMask::new().with_file_read_data(true))
+                    .with_options(CreateOptions::new().with_open_reparse_point(true));
+            let resource = client.create_file(&path, &args).await.map_err(smb_error)?;
+            handle(&resource).close().await.map_err(smb_error)?;
+            Ok(true)
+        })
+        .await
+    }
+
+    async fn shares(&self, host: &str) -> Result<Vec<Share>> {
+        self.bounded(host, async {
+            let target = Target::smb(host, "IPC$", "")?;
+            let (client, _) = self.connect(&target).await?;
+            rpc::list_shares(&client, host).await
+        })
+        .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn zero_timeout_rejected() {
+        let options = SmbOptions {
+            timeout: Duration::ZERO,
+            ..Default::default()
+        };
+        assert!(SmbBackend::new(AuthConfig::default(), options).is_err());
+    }
+    #[test]
+    fn timestamp_handles_pre_epoch() {
+        assert_eq!(
+            modified(-1),
+            UNIX_EPOCH.checked_sub(Duration::from_nanos(1))
+        );
+    }
+}

@@ -1,0 +1,7 @@
+/target/
+**/target/
+**/__pycache__/
+/default.toml
+*.log
+.DS_Store
+

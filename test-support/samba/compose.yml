@@ -1,0 +1,32 @@
+name: rustsnaff-fixtures
+
+services:
+  dc:
+    build: .
+    hostname: dc
+    domainname: rustsnaff.test
+    ports:
+      - "127.0.0.1:1445:445"
+      - "127.0.0.1:1088:88"
+      - "127.0.0.1:1389:389"
+      - "127.0.0.1:1636:636"
+    volumes:
+      - ./artifacts:/artifacts
+    healthcheck:
+      test: ["CMD-SHELL", "test -f /artifacts/ready && smbclient //127.0.0.1/fixture -U 'RUSTSNAFF\\scanner%Scanner-Passw0rd!2026' --use-kerberos=off -c ls >/dev/null 2>&1"]
+      interval: 3s
+      timeout: 5s
+      retries: 50
+      start_period: 15s
+  guest:
+    build: .
+    hostname: guest
+    command: ["/usr/local/bin/guest.sh"]
+    ports:
+      - "127.0.0.1:1446:445"
+    healthcheck:
+      test: ["CMD-SHELL", "smbclient //127.0.0.1/fixture -N -c ls >/dev/null 2>&1"]
+      interval: 3s
+      timeout: 5s
+      retries: 20
+

@@ -1,0 +1,73 @@
+[package]
+name = "rustsnaff"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.93"
+description = "Native, cross-platform share and file discovery with Snaffler-compatible rules"
+license = "GPL-3.0-only"
+readme = "README.md"
+keywords = ["smb", "scanner", "snaffler", "active-directory"]
+categories = ["command-line-utilities", "filesystem", "network-programming"]
+
+[lib]
+name = "rustsnaff"
+path = "src/lib.rs"
+
+[[bin]]
+name = "rustsnaff"
+path = "src/main.rs"
+
+[dependencies]
+aho-corasick = "1"
+async-trait = "0.1"
+chrono = { version = "0.4", features = ["serde"] }
+clap = { version = "4", features = ["derive", "env"] }
+fancy-regex = "0.21"
+futures = "0.3"
+hex = "0.4"
+ldap3 = { path = "vendor/ldap3", default-features = false, features = ["tls-rustls", "rustls-provider"] }
+libc = "0.2"
+md-5 = "0.10"
+memchr = "2"
+p12-keystore = { path = "vendor/p12-keystore" }
+pem = "3"
+pkcs8 = { version = "0.11", features = ["encryption", "sha1-insecure", "3des"] }
+picky-krb = "0.13.3"
+picky = { version = "=7.0.0-rc.31", default-features = false, features = ["x509"] }
+picky-asn1-der = "0.5"
+picky-asn1-x509 = "0.16"
+quick-xml = "0.38"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-no-provider"] }
+regex = "1"
+regex-syntax = "0.8"
+rustls = { version = "0.23", default-features = false, features = ["std", "tls12"] }
+rustls-native-certs = "0.8"
+rustls-pemfile = "2"
+rustls-rustcrypto = "0.1.0-pre.0"
+secrecy = "0.10"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+smb = { path = "vendor/smb", default-features = false, features = ["async", "sign", "encrypt", "kerberos", "netbios-transport"] }
+sspi = { path = "vendor/sspi", default-features = false, features = ["dns_resolver", "scard"] }
+tempfile = "3"
+thiserror = "2"
+tokio = { version = "1", features = ["fs", "io-util", "macros", "rt-multi-thread", "signal", "sync", "time", "net"] }
+tokio-util = { version = "0.7", features = ["rt"] }
+toml = "0.8"
+url = "2"
+webpki-roots = "1"
+x509-parser = { version = "0.18", default-features = false }
+zeroize = { version = "1", features = ["derive"] }
+
+[dev-dependencies]
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true
+
+[[bench]]
+name = "perf"
+harness = false
+
