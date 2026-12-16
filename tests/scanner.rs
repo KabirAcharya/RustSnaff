@@ -42,6 +42,8 @@ struct MemoryBackend {
     metadata_calls: AtomicUsize,
     active_waits: AtomicUsize,
     started: Notify,
+    /// Each backend call's host (lowercase) in order, and whether it was a release.
+    calls: Mutex<Vec<(String, bool)>>,
 }
 
 impl MemoryBackend {
@@ -73,6 +75,15 @@ impl MemoryBackend {
         );
     }
 
+    fn called(&self, target: &Target) {
+        if let Target::Smb { host, .. } = target {
+            self.calls
+                .lock()
+                .unwrap()
+                .push((host.to_lowercase(), false));
+        }
+    }
+
     fn node(&self, target: &Target) -> Result<&Node> {
         self.nodes.get(target).ok_or_else(|| {
             std::io::Error::new(std::io::ErrorKind::NotFound, "fixture entry missing").into()
@@ -100,11 +111,13 @@ impl Drop for WaitGuard<'_> {
 #[async_trait]
 impl Backend for MemoryBackend {
     async fn metadata(&self, target: &Target) -> Result<Entry> {
+        self.called(target);
         self.metadata_calls.fetch_add(1, Ordering::SeqCst);
         self.entry(target)
     }
 
     async fn read_dir(&self, target: &Target) -> Result<Vec<Entry>> {
+        self.called(target);
         let node = self.node(target)?;
         if node.denied {
             return Err(permission_denied());
@@ -122,6 +135,7 @@ impl Backend for MemoryBackend {
     }
 
     async fn read_file(&self, target: &Target, max_bytes: u64) -> Result<Vec<u8>> {
+        self.called(target);
         let node = self.node(target)?;
         if node.denied {
             return Err(permission_denied());
@@ -144,11 +158,20 @@ impl Backend for MemoryBackend {
     }
 
     async fn can_read(&self, target: &Target) -> Result<bool> {
+        self.called(target);
         Ok(!self.node(target)?.denied)
     }
 
     async fn shares(&self, host: &str) -> Result<Vec<Share>> {
+        self.calls
+            .lock()
+            .unwrap()
+            .push((host.to_lowercase(), false));
         Ok(self.shares.get(host).cloned().unwrap_or_default())
+    }
+
+    async fn release(&self, host: &str) {
+        self.calls.lock().unwrap().push((host.to_owned(), true));
     }
 }
 
@@ -847,4 +870,72 @@ async fn pre_epoch_file_times_survive_work_spooling_and_finding_json() {
         panic!("expected finding event")
     };
     assert_eq!(decoded.modified, Some(before_epoch));
+}
+
+#[tokio::test]
+async fn each_host_is_released_once_after_its_last_work() {
+    for config in [
+        tiny_queues(),
+        ScanConfig {
+            max_threads: 8,
+            ..ScanConfig::default()
+        },
+    ] {
+        let mut backend = MemoryBackend::default();
+        let mut hosts = Vec::new();
+        for (listed, share_host) in [
+            ("A.EXAMPLE.TEST", "a.example.test"),
+            ("b.example.test", "B.example.test"),
+            ("empty.example.test", "empty.example.test"),
+        ] {
+            let shares: Vec<Share> = ["one", "two"]
+                .into_iter()
+                .filter(|_| !listed.starts_with("empty"))
+                .map(|name| Share {
+                    host: share_host.into(),
+                    name: name.into(),
+                    remark: String::new(),
+                    kind: 0,
+                })
+                .collect();
+            for share in &shares {
+                populate_tree(&mut backend, share.target(), 2);
+            }
+            backend.shares.insert(listed.into(), shares);
+            hosts.push(listed.to_owned());
+        }
+        let plan = ScanPlan {
+            hosts,
+            ..Default::default()
+        };
+        let backend = Arc::new(backend);
+        let scanner = scanner(config).with_backend(backend.clone());
+        let report = timeout(
+            DEADLINE,
+            scanner.scan_plan(plan, CancellationToken::new(), |_| {}),
+        )
+        .await
+        .expect("scan exceeded 10 seconds")
+        .unwrap();
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+        assert_eq!(report.findings.len(), 2 * 2 * 13);
+
+        let calls = backend.calls.lock().unwrap().clone();
+        for host in ["a.example.test", "b.example.test", "empty.example.test"] {
+            let releases: Vec<usize> = (0..calls.len())
+                .filter(|&i| calls[i] == (host.to_owned(), true))
+                .collect();
+            assert_eq!(releases.len(), 1, "{host} released {releases:?}");
+            let last_use = calls
+                .iter()
+                .rposition(|(h, release)| h == host && !release)
+                .expect("host was used");
+            assert!(
+                last_use < releases[0],
+                "{host} released at {} before its last use at {last_use}",
+                releases[0]
+            );
+        }
+        assert_eq!(calls.iter().filter(|(_, release)| *release).count(), 3);
+    }
 }

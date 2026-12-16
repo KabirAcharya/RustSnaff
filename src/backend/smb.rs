@@ -535,6 +535,21 @@ impl Backend for SmbBackend {
         })
         .await
     }
+
+    /// Close the host's sessions and connection, so a scan of many hosts holds
+    /// connections only to hosts it still has work for.
+    async fn release(&self, host: &str) {
+        let Some(released) = self.hosts.write().await.remove(&host.to_lowercase()) else {
+            return;
+        };
+        // Detached, with the same deadline as `close`: the scanner's coordinator
+        // never waits on a slow server. A failed close only loses a connection
+        // the scan no longer needs.
+        let deadline = self.options.timeout;
+        tokio::spawn(async move {
+            let _ = tokio::time::timeout(deadline, released.client.close()).await;
+        });
+    }
 }
 
 #[cfg(test)]

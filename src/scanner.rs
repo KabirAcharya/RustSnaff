@@ -16,7 +16,8 @@ use futures::{StreamExt, stream::FuturesUnordered};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::{BTreeMap, HashSet},
+    borrow::Cow,
+    collections::{BTreeMap, HashMap, HashSet},
     path::{Path, PathBuf},
     sync::Arc,
     time::{Duration, Instant, SystemTime},
@@ -226,8 +227,9 @@ impl Scanner {
             PendingQueue::new(self.config.max_file_queue, disk),
         ];
         let mut seen: HashSet<WorkKey> = HashSet::new();
+        let mut host_work = HostWork::default();
         for host in plan.hosts {
-            enqueue(&mut queues, &mut seen, Work::Host { host })?;
+            enqueue(&mut queues, &mut seen, &mut host_work, Work::Host { host })?;
         }
         for mut target in plan.targets {
             if let Target::Local(path) = &target {
@@ -239,6 +241,7 @@ impl Scanner {
             enqueue(
                 &mut queues,
                 &mut seen,
+                &mut host_work,
                 Work::Inspect {
                     target,
                     depth: 0,
@@ -320,6 +323,7 @@ impl Scanner {
                                 && !replicas.insert(replica)
                             {
                                 report.statistics.skipped += 1;
+                                host_work.finish(&work, context.backend.as_ref()).await;
                                 continue;
                             }
                             for event in output.events {
@@ -336,7 +340,7 @@ impl Scanner {
                                 }
                                 let target = share.target();
                                 let alias = plan.dfs_aliases.get(&target.to_string().to_lowercase()).cloned();
-                                enqueue(&mut queues, &mut seen, Work::OpenShare { share, alias })?;
+                                enqueue(&mut queues, &mut seen, &mut host_work, Work::OpenShare { share, alias })?;
                             }
                             if !output.children.is_empty() {
                                 let inline_cfg = fast_metadata.then(|| context.eval_config(None));
@@ -376,6 +380,7 @@ impl Scanner {
                                                 continue;
                                             }
                                             Ok(_) => {
+                                                host_work.add(&child);
                                                 queues[2].push(child)?;
                                                 continue;
                                             }
@@ -398,11 +403,13 @@ impl Scanner {
                                             }
                                         }
                                     }
-                                    enqueue(&mut queues, &mut seen, child)?;
+                                    enqueue(&mut queues, &mut seen, &mut host_work, child)?;
                                 }
                             }
                         }
                     }
+                    // Only now, with the work's children queued and counted.
+                    host_work.finish(&work, context.backend.as_ref()).await;
                 },
                 _ = progress.tick() => {
                     report.statistics.elapsed_ms = started.elapsed().as_millis().min(u64::MAX as u128) as u64;
@@ -582,6 +589,17 @@ impl Work {
             _ => None,
         }
     }
+    /// The SMB host whose connection this work uses.
+    fn smb_host(&self) -> Option<&str> {
+        match self {
+            Self::Host { host } => Some(host),
+            Self::OpenShare { share, .. } => Some(&share.host),
+            _ => match self.target()? {
+                Target::Smb { host, .. } => Some(host),
+                Target::Local(_) => None,
+            },
+        }
+    }
     fn label(&self) -> String {
         match self {
             Self::Host { host } => format!("enumerate shares on {host}"),
@@ -622,12 +640,62 @@ impl Work {
 fn enqueue(
     queues: &mut [PendingQueue<Work>; 3],
     seen: &mut HashSet<WorkKey>,
+    host_work: &mut HostWork,
     work: Work,
 ) -> Result<()> {
     if seen.insert(work.key()) {
+        host_work.add(&work);
         queues[work.stage()].push(work)?;
     }
     Ok(())
+}
+
+/// Queued and running work per SMB host (lowercase), so the backend can close
+/// a host's connection as soon as the scan has nothing more for it. A scan of
+/// a domain would otherwise hold a connection to every host until it ends.
+#[derive(Default)]
+struct HostWork(HashMap<String, usize>);
+impl HostWork {
+    fn add(&mut self, work: &Work) {
+        let Some(host) = work.smb_host() else {
+            return;
+        };
+        let host = host_key(host);
+        match self.0.get_mut(host.as_ref()) {
+            Some(count) => *count += 1,
+            None => {
+                self.0.insert(host.into_owned(), 1);
+            }
+        }
+    }
+    /// `work` has finished and its children are queued: release its host if
+    /// that was the host's last work.
+    async fn finish(&mut self, work: &Work, backend: &dyn Backend) {
+        let Some(host) = work.smb_host() else {
+            return;
+        };
+        let host = host_key(host);
+        let Some(count) = self.0.get_mut(host.as_ref()) else {
+            return;
+        };
+        *count -= 1;
+        if *count == 0 {
+            self.0.remove(host.as_ref());
+            backend.release(&host).await;
+        }
+    }
+}
+
+/// Host names compare case-insensitively. Most are lowercase ASCII already.
+fn host_key(host: &str) -> Cow<'_, str> {
+    if host
+        .bytes()
+        .any(|b| !b.is_ascii() || b.is_ascii_uppercase())
+    {
+        Cow::Owned(host.to_lowercase())
+    } else {
+        Cow::Borrowed(host)
+    }
 }
 #[derive(Default)]
 struct WorkOutput {

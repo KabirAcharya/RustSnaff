@@ -570,6 +570,11 @@ pub trait Backend: Send + Sync {
             "share enumeration unsupported for {host}"
         )))
     }
+    /// The scanner has no queued or running work left for `host` (lowercase).
+    /// A backend that keeps a connection per host can close it now. Work for
+    /// the host can still turn up later, from another host's share list, and
+    /// then connects again.
+    async fn release(&self, _host: &str) {}
 }
 
 /// Routes local and remote targets without relying on OS-specific mounts.
@@ -611,6 +616,9 @@ impl Backend for CompositeBackend {
     }
     async fn shares(&self, h: &str) -> Result<Vec<Share>> {
         self.remote.shares(h).await
+    }
+    async fn release(&self, h: &str) {
+        self.remote.release(h).await
     }
 }
 
