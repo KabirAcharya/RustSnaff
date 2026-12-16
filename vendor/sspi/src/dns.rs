@@ -454,26 +454,25 @@ where
 {
     use std::thread;
 
-    use tokio::runtime::{Builder, Handle, Runtime, RuntimeFlavor};
-    use tokio::task;
+    use tokio::runtime::{Builder, Handle, Runtime};
 
     fn new_runtime() -> Runtime {
         Builder::new_current_thread().enable_all().build().unwrap()
     }
 
-    match Handle::try_current() {
-        Ok(handle) => {
-            match handle.runtime_flavor() {
-                RuntimeFlavor::CurrentThread => thread::scope(|s| {
-                    s.spawn(move || new_runtime().block_on(fut.into_future()))
-                        .join()
-                        .unwrap()
-                }),
-                // block_in_place can't be used in current_thread runtime
-                _ => task::block_in_place(move || handle.block_on(fut.into_future())),
-            }
-        }
-        Err(_) => new_runtime().block_on(fut.into_future()),
+    // Inside a runtime, run the lookup on its own thread and runtime. Never
+    // `block_in_place` + `Handle::block_on` on the caller's thread: on the
+    // thread that runs `Runtime::block_on`, the nested `block_on` shares the
+    // thread's parker, swallows wake-ups meant for the outer future and can
+    // leave every other future it polls waiting for an unrelated timer.
+    if Handle::try_current().is_ok() {
+        thread::scope(|s| {
+            s.spawn(move || new_runtime().block_on(fut.into_future()))
+                .join()
+                .unwrap()
+        })
+    } else {
+        new_runtime().block_on(fut.into_future())
     }
 }
 
