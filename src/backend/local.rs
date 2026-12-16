@@ -76,17 +76,15 @@ fn inaccessible(error: &Error) -> bool {
     let Error::Io(error) = error else {
         return false;
     };
-    if matches!(
-        error.kind(),
-        std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::InvalidInput
-    ) {
-        return true;
-    }
     #[cfg(unix)]
-    if error.raw_os_error() == Some(libc::ELOOP) {
-        return true;
-    }
-    false
+    let looped = error.raw_os_error() == Some(libc::ELOOP);
+    #[cfg(not(unix))]
+    let looped = false;
+    looped
+        || matches!(
+            error.kind(),
+            std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::InvalidInput
+        )
 }
 
 #[async_trait]
