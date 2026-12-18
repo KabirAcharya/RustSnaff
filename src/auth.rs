@@ -208,6 +208,20 @@ impl AuthConfig {
         Username::parse(&qualified).map_err(|e| Error::Config(format!("invalid username: {e}")))
     }
 
+    /// The same password identity over NTLM only, for a server that turns away
+    /// its Kerberos ticket (a stale machine key, an SPN on another account, a
+    /// NAS without Kerberos). Windows' Negotiate falls back the same way. `None`
+    /// unless Kerberos was chosen automatically for a password, where NTLM is
+    /// already allowed.
+    pub fn ntlm_fallback(&self) -> Option<Self> {
+        (self.mode == AuthMode::Auto && self.password.is_some() && self.prefer_kerberos()).then(
+            || Self {
+                mode: AuthMode::Ntlm,
+                ..self.clone()
+            },
+        )
+    }
+
     fn prefer_kerberos(&self) -> bool {
         self.mode == AuthMode::Kerberos
             || self.aes_key.is_some()
@@ -478,6 +492,43 @@ mod tests {
             ..auth
         };
         assert_eq!(auth.principal(true).unwrap().inner(), "user@OTHER.EXAMPLE");
+    }
+    #[test]
+    fn only_an_automatic_kerberos_password_falls_back_to_ntlm() {
+        let auth = AuthConfig {
+            username: Some("scanner".into()),
+            domain: Some("corp.example".into()),
+            password: Some("synthetic".into()),
+            kdc: Some("dc.corp.example".into()),
+            ..Default::default()
+        };
+        let ntlm = auth
+            .ntlm_fallback()
+            .expect("password over Kerberos falls back");
+        assert_eq!(ntlm.mode, AuthMode::Ntlm);
+        assert_eq!(
+            ntlm.principal(false).unwrap().inner(),
+            "corp.example\\scanner"
+        );
+        assert!(ntlm.credentials().is_ok() && ntlm.negotiate_config().is_ok());
+        assert!(ntlm.ntlm_fallback().is_none());
+        for strict in [
+            AuthConfig {
+                mode: AuthMode::Kerberos,
+                ..auth.clone()
+            },
+            AuthConfig {
+                password: None,
+                aes_key: Some("00".repeat(16)),
+                ..auth.clone()
+            },
+            AuthConfig {
+                domain: None,
+                ..auth.clone()
+            },
+        ] {
+            assert!(strict.ntlm_fallback().is_none(), "{strict:?}");
+        }
     }
     #[test]
     fn credentials_are_redacted() {

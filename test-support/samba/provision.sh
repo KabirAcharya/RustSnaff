@@ -80,6 +80,9 @@ samba-tool user setexpiry scanner --noexpiry
 # Explicit IP SPNs make host-side tests independent of /etc/hosts and host DNS.
 samba-tool spn add cifs/127.0.0.1 'DC$'
 samba-tool spn add ldap/127.0.0.1 'DC$'
+# Tickets for this address are encrypted for another account, so the server
+# cannot accept them, as with a stale machine key or a duplicate SPN.
+samba-tool spn add cifs/127.0.0.2 svc_backup
 samba-tool domain exportkeytab /artifacts/scanner.keytab --principal=scanner
 python3 /usr/local/bin/dfs-fixture.py
 

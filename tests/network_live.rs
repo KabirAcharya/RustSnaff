@@ -411,6 +411,49 @@ async fn kerberos_final_session_setup_signature_tampering_is_rejected() {
 
 #[tokio::test]
 #[ignore = "requires isolated Samba fixture"]
+async fn a_host_that_turns_away_the_kerberos_ticket_is_read_over_ntlm() {
+    // The fixture registers this address's SPN on another account: the KDC
+    // issues tickets the server cannot accept, as for a Windows host with a
+    // stale machine key or a duplicate SPN. Windows' Negotiate then uses NTLM.
+    let fixture = Fixture::load();
+    let host = std::env::var("RUSTSNAFF_TEST_MISKEYED_HOST").unwrap_or_else(|_| "127.0.0.2".into());
+    let root = Target::smb(&host, "fixture", "").unwrap();
+
+    let kerberos_only = fixture.smb(fixture.auth("kerberos_password"), false);
+    let refused = tokio::time::timeout(Duration::from_secs(60), kerberos_only.read_dir(&root))
+        .await
+        .expect("Kerberos-only listing must finish");
+    assert!(
+        refused.is_err(),
+        "the fixture's host accepted the miskeyed ticket, so this test cannot reach the fallback"
+    );
+
+    let mut auth = fixture.auth("kerberos_password");
+    auth.mode = AuthMode::Auto;
+    let backend = fixture.smb(auth, false);
+    let entries = tokio::time::timeout(Duration::from_secs(60), backend.read_dir(&root))
+        .await
+        .expect("listing must finish")
+        .expect("listed over NTLM after the host turned away Kerberos");
+    assert!(
+        entries
+            .iter()
+            .any(|e| e.target.file_name() == "fixture.txt")
+    );
+    // The host stays on NTLM for later connections.
+    backend.release(&host).await;
+    let file = root.join("fixture.txt").unwrap();
+    assert_eq!(
+        backend
+            .read_file(&file, 1024)
+            .await
+            .expect("read over NTLM"),
+        EXPECTED
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires isolated Samba fixture"]
 async fn authentication_failure_does_not_fall_back_to_anonymous() {
     let fixture = Fixture::load();
     let mut auth = fixture.auth("ntlm_password");

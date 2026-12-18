@@ -7,6 +7,8 @@ services:
     domainname: rustsnaff.test
     ports:
       - "127.0.0.1:1445:445"
+      # A second address whose SPN is on another account (provision.sh).
+      - "127.0.0.2:1445:445"
       - "127.0.0.1:1088:88"
       - "127.0.0.1:1389:389"
       - "127.0.0.1:1636:636"

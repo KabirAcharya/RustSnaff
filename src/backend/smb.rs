@@ -11,11 +11,13 @@ use async_trait::async_trait;
 use futures::StreamExt;
 use smb::{
     Client, ClientConfig, ConnectionConfig, CreateOptions, Directory, FileAccessMask,
-    FileCreateArgs, FileDirectoryInformation, GetLen, ReadAt, Resource, ResourceHandle, UncPath,
+    FileCreateArgs, FileDirectoryInformation, GetLen, ReadAt, Resource, ResourceHandle, Status,
+    UncPath, transport::TransportError,
 };
 use std::{
-    collections::HashMap,
-    sync::Arc,
+    collections::{HashMap, HashSet},
+    future::Future,
+    sync::{Arc, Mutex},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use tokio::sync::{OnceCell, RwLock};
@@ -43,6 +45,8 @@ struct HostClient {
     /// Per-share initialization cells so connecting to one share never blocks
     /// concurrent operations on other already-connected shares on the same host.
     shares: RwLock<HashMap<String, Arc<OnceCell<()>>>>,
+    /// Authenticates over NTLM: the host turned away the Kerberos ticket.
+    ntlm: bool,
 }
 
 /// Fast ASCII-lowercase lookup helper for `HashMap<String, V>` avoiding heap
@@ -65,11 +69,19 @@ fn get_ascii_ci<'a, V>(map: &'a HashMap<String, V>, key: &str) -> Option<&'a V> 
 /// independent handles and run concurrently; authentication is serialized only
 /// per-share while a new share is connected. No scan worker waits for a child
 /// work queue.
+///
+/// A host's connection is reused until the scanner releases the host. When the
+/// server has dropped it (servers close idle connections; sessions expire), an
+/// operation that finds it gone runs once more on a new connection.
 pub struct SmbBackend {
     auth: AuthConfig,
     options: SmbOptions,
     config: OnceCell<ClientConfig>,
+    /// `auth` over NTLM only, for hosts that turn away its Kerberos tickets.
+    ntlm_config: OnceCell<ClientConfig>,
     hosts: RwLock<HashMap<String, Arc<HostClient>>>,
+    /// Hosts (lowercase) that turned away Kerberos: their clients use NTLM.
+    ntlm_hosts: Mutex<HashSet<String>>,
 }
 
 impl std::fmt::Debug for SmbBackend {
@@ -91,8 +103,37 @@ impl SmbBackend {
             auth,
             options,
             config: OnceCell::new(),
+            ntlm_config: OnceCell::new(),
             hosts: RwLock::new(HashMap::new()),
+            ntlm_hosts: Mutex::new(HashSet::new()),
         })
+    }
+
+    fn client_config(&self, auth: &AuthConfig) -> Result<ClientConfig> {
+        let connection = ConnectionConfig {
+            port: Some(self.options.port),
+            timeout: Some(self.options.timeout),
+            credentials: Some(auth.credentials()?),
+            negotiate_config: Some(auth.negotiate_config()?),
+            encryption_mode: if self.options.require_encryption {
+                smb::connection::EncryptionMode::Required
+            } else {
+                smb::connection::EncryptionMode::Allowed
+            },
+            allow_unsigned_guest_access: self.options.allow_unsigned_guest,
+            client_name: Some("rustsnaff".into()),
+            smb2_only_negotiate: true,
+            credits_backlog: Some(512),
+            ..Default::default()
+        };
+        Ok(ClientConfig {
+            connection,
+            ..Default::default()
+        })
+    }
+
+    fn ntlm_hosts(&self) -> std::sync::MutexGuard<'_, HashSet<String>> {
+        self.ntlm_hosts.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     async fn host(&self, host: &str) -> Result<Arc<HostClient>> {
@@ -106,31 +147,20 @@ impl SmbBackend {
                 return Ok(existing.clone());
             }
         }
-        let config = self
-            .config
-            .get_or_try_init(|| async {
-                let connection = ConnectionConfig {
-                    port: Some(self.options.port),
-                    timeout: Some(self.options.timeout),
-                    credentials: Some(self.auth.credentials()?),
-                    negotiate_config: Some(self.auth.negotiate_config()?),
-                    encryption_mode: if self.options.require_encryption {
-                        smb::connection::EncryptionMode::Required
-                    } else {
-                        smb::connection::EncryptionMode::Allowed
-                    },
-                    allow_unsigned_guest_access: self.options.allow_unsigned_guest,
-                    client_name: Some("rustsnaff".into()),
-                    smb2_only_negotiate: true,
-                    credits_backlog: Some(512),
-                    ..Default::default()
-                };
-                Ok::<_, Error>(ClientConfig {
-                    connection,
-                    ..Default::default()
-                })
-            })
-            .await?;
+        let ntlm = self.ntlm_hosts().contains(&host.to_lowercase());
+        let config = if ntlm {
+            let fallback = self
+                .auth
+                .ntlm_fallback()
+                .ok_or_else(|| Error::Config("this identity does not fall back to NTLM".into()))?;
+            self.ntlm_config
+                .get_or_try_init(|| async { self.client_config(&fallback) })
+                .await?
+        } else {
+            self.config
+                .get_or_try_init(|| async { self.client_config(&self.auth) })
+                .await?
+        };
         let mut hosts = self.hosts.write().await;
         Ok(hosts
             .entry(host.to_lowercase())
@@ -138,27 +168,31 @@ impl SmbBackend {
                 Arc::new(HostClient {
                     client: Arc::new(Client::new(config.clone())),
                     shares: RwLock::new(HashMap::new()),
+                    ntlm,
                 })
             })
             .clone())
     }
 
-    async fn connect(&self, target: &Target) -> Result<(Arc<Client>, UncPath)> {
+    /// The host client's connection to the target's share, connected on first use.
+    async fn open_share(
+        &self,
+        host_client: &HostClient,
+        target: &Target,
+    ) -> std::result::Result<UncPath, Failure> {
         let Target::Smb { host, share, path } = target else {
-            return Err(Error::Backend("SMB backend requires an SMB target".into()));
+            return Err(Error::Backend("SMB backend requires an SMB target".into()).into());
         };
         let unc = UncPath::new(host)
-            .and_then(|p| p.with_share(share))
-            .map_err(smb_error)?
+            .and_then(|p| p.with_share(share))?
             .with_path(path);
-        let host_client = self.host(host).await?;
 
         // Fast read-lock path: share already has an initialized OnceCell.
         let cell = {
             let shares = host_client.shares.read().await;
             if let Some(existing) = get_ascii_ci(&shares, share) {
                 if existing.initialized() {
-                    return Ok((host_client.client.clone(), unc));
+                    return Ok(unc);
                 }
                 existing.clone()
             } else {
@@ -188,22 +222,90 @@ impl SmbBackend {
                 .client
                 .share_connect(&unc, username, String::new())
                 .await
-                .map_err(smb_error)?;
-            Ok::<_, Error>(())
         })
         .await?;
 
-        Ok((host_client.client.clone(), unc))
+        Ok(unc)
     }
 
-    async fn bounded<T>(
+    /// Run `op` on the host's connection to the target's share, within the
+    /// timeout. When the server has dropped the connection or session, `op`
+    /// runs once more on a new connection. When the host turns away the
+    /// Kerberos ticket, it is tried once more over NTLM, as Windows' Negotiate
+    /// would.
+    async fn on_host<T, F, Fut>(&self, target: &Target, op: F) -> Result<T>
+    where
+        F: Fn(Arc<Client>, UncPath) -> Fut,
+        Fut: Future<Output = std::result::Result<T, Failure>>,
+    {
+        let Target::Smb { host, .. } = target else {
+            return Err(Error::Backend("SMB backend requires an SMB target".into()));
+        };
+        let (mut reconnected, mut fell_back) = (false, false);
+        loop {
+            let host_client = self.host(host).await?;
+            let attempt = self.bounded(target, async {
+                let unc = self.open_share(&host_client, target).await?;
+                op(host_client.client.clone(), unc).await
+            });
+            let failure = match attempt.await {
+                Ok(value) => return Ok(value),
+                Err(failure) => failure,
+            };
+            if !fell_back
+                && !host_client.ntlm
+                && failure.kerberos_turned_away()
+                && self.auth.ntlm_fallback().is_some()
+            {
+                fell_back = true;
+                self.ntlm_hosts().insert(host.to_lowercase());
+            } else if !reconnected && failure.connection_lost() {
+                reconnected = true;
+            } else {
+                return Err(failure.into_error());
+            }
+            self.evict(host, &host_client).await;
+        }
+    }
+
+    async fn bounded<T, E: From<Error>>(
         &self,
         target: impl std::fmt::Display,
-        future: impl std::future::Future<Output = Result<T>>,
-    ) -> Result<T> {
+        future: impl Future<Output = std::result::Result<T, E>>,
+    ) -> std::result::Result<T, E> {
         tokio::time::timeout(self.options.timeout, future)
             .await
-            .map_err(|_| Error::Timeout(format!("SMB operation on {target}")))?
+            .map_err(|_| E::from(Error::Timeout(format!("SMB operation on {target}"))))?
+    }
+
+    /// Drop `stale` if it is still the host's client. Operations that already
+    /// replaced it keep their new connection.
+    async fn evict(&self, host: &str, stale: &Arc<HostClient>) {
+        let key = host.to_lowercase();
+        let removed = {
+            let mut hosts = self.hosts.write().await;
+            if hosts
+                .get(&key)
+                .is_some_and(|current| Arc::ptr_eq(current, stale))
+            {
+                hosts.remove(&key)
+            } else {
+                None
+            }
+        };
+        if let Some(removed) = removed {
+            self.close_detached(removed);
+        }
+    }
+
+    /// Close a client the backend no longer holds. Detached, with the same
+    /// deadline as `close`: the scanner's coordinator never waits on a slow
+    /// server, and a failed close only loses a connection nothing uses.
+    fn close_detached(&self, host: Arc<HostClient>) {
+        let deadline = self.options.timeout;
+        tokio::spawn(async move {
+            let _ = tokio::time::timeout(deadline, host.client.close()).await;
+        });
     }
 
     /// Close sessions and transports. Call after outstanding backend operations
@@ -243,6 +345,82 @@ impl SmbBackend {
     }
 }
 
+/// An SMB operation's failure, kept typed until the backend has decided
+/// whether a new connection could succeed.
+enum Failure {
+    Smb(Box<smb::Error>),
+    Other(Error),
+}
+impl From<smb::Error> for Failure {
+    fn from(error: smb::Error) -> Self {
+        Self::Smb(Box::new(error))
+    }
+}
+impl From<Error> for Failure {
+    fn from(error: Error) -> Self {
+        Self::Other(error)
+    }
+}
+
+const SESSION_EXPIRED: u32 = Status::NetworkSessionExpired as u32;
+const SESSION_DELETED: u32 = Status::UserSessionDeleted as u32;
+const SHARE_DISCONNECTED: u32 = Status::NetworkNameDeleted as u32;
+const MORE_PROCESSING: u32 = Status::MoreProcessingRequired as u32;
+
+impl Failure {
+    fn into_error(self) -> Error {
+        match self {
+            Self::Smb(error) => smb_error(*error),
+            Self::Other(error) => error,
+        }
+    }
+
+    /// The server dropped the connection or the session under it: closed it
+    /// while idle (Windows after 15 minutes), reset it, or expired or deleted
+    /// the session or tree. A reply that fails its signature check counts too:
+    /// a server cannot sign for a session it has already deleted.
+    fn connection_lost(&self) -> bool {
+        let Self::Smb(error) = self else {
+            return false;
+        };
+        match error.as_ref() {
+            smb::Error::ConnectionStopped
+            | smb::Error::TranformFailed(_)
+            | smb::Error::SignatureVerificationFailed
+            | smb::Error::TransportError(TransportError::NotConnected) => true,
+            smb::Error::IoError(error)
+            | smb::Error::TransportError(TransportError::IoError(error)) => io_lost(error),
+            smb::Error::ReceivedErrorMessage(status, _)
+            | smb::Error::UnexpectedMessageStatus(status) => {
+                matches!(
+                    *status,
+                    SESSION_EXPIRED | SESSION_DELETED | SHARE_DISCONNECTED
+                )
+            }
+            _ => false,
+        }
+    }
+
+    /// Session setup answered the Kerberos ticket by asking for more: the
+    /// host could not accept the ticket and offered NTLM instead.
+    fn kerberos_turned_away(&self) -> bool {
+        matches!(self, Self::Smb(error)
+            if matches!(error.as_ref(), smb::Error::UnexpectedMessageStatus(MORE_PROCESSING)))
+    }
+}
+
+fn io_lost(error: &std::io::Error) -> bool {
+    use std::io::ErrorKind;
+    matches!(
+        error.kind(),
+        ErrorKind::ConnectionReset
+            | ErrorKind::ConnectionAborted
+            | ErrorKind::BrokenPipe
+            | ErrorKind::UnexpectedEof
+            | ErrorKind::NotConnected
+    )
+}
+
 fn smb_error(error: smb::Error) -> Error {
     Error::Backend(format!("SMB: {error}"))
 }
@@ -274,25 +452,16 @@ fn modified(nanos: i128) -> Option<SystemTime> {
 #[async_trait]
 impl Backend for SmbBackend {
     async fn metadata(&self, target: &Target) -> Result<Entry> {
-        self.bounded(target, async {
-            let (client, path) = self.connect(target).await?;
+        self.on_host(target, |client, path| async move {
             let args = FileCreateArgs::make_open_existing(
                 FileAccessMask::new().with_file_read_attributes(true),
             )
             .with_options(CreateOptions::new().with_open_reparse_point(true));
-            let (mut resource, mut physical) = client
-                .create_file_resolved(&path, &args)
-                .await
-                .map_err(smb_error)?;
+            let (mut resource, mut physical) = client.create_file_resolved(&path, &args).await?;
             // Use attributes and timestamps returned directly in the SMB2
             // CREATE response, avoiding an extra QUERY_INFO round-trip.
             if handle(&resource).file_attributes().reparse_point()
-                && client
-                    .get_tree(&physical)
-                    .await
-                    .map_err(smb_error)?
-                    .is_dfs_root()
-                    .map_err(smb_error)?
+                && client.get_tree(&physical).await?.is_dfs_root()?
             {
                 let directory_args = args.clone().with_options(
                     CreateOptions::new()
@@ -304,11 +473,11 @@ impl Backend for SmbBackend {
                     .await
                 {
                     if directory.is_dir() && resolved != physical {
-                        handle(&resource).close().await.map_err(smb_error)?;
+                        handle(&resource).close().await?;
                         resource = directory;
                         physical = resolved;
                     } else {
-                        handle(&directory).close().await.map_err(smb_error)?;
+                        handle(&directory).close().await?;
                     }
                 }
             }
@@ -323,7 +492,7 @@ impl Backend for SmbBackend {
                 EntryKind::Other
             };
             let len = if let Resource::File(file) = &resource {
-                file.get_len().await.map_err(smb_error)?
+                file.get_len().await?
             } else {
                 0
             };
@@ -333,8 +502,8 @@ impl Backend for SmbBackend {
                 len,
                 modified: modified(h.modified().assume_utc().unix_timestamp_nanos()),
             };
-            h.close().await.map_err(smb_error)?;
-            Ok(entry)
+            h.close().await?;
+            Ok::<_, Failure>(entry)
         })
         .await
     }
@@ -348,26 +517,18 @@ impl Backend for SmbBackend {
     }
 
     async fn list_dir(&self, target: &Target) -> Result<DirectoryListing> {
-        self.bounded(target, async {
-            let (client, path) = self.connect(target).await?;
+        self.on_host(target, |client, path| async move {
             let directory_args = FileCreateArgs::make_list_dir().with_options(
                 CreateOptions::new()
                     .with_directory_file(true)
                     .with_open_reparse_point(true),
             );
-            let (resource, resolved_path) = client
-                .create_file_resolved(&path, &directory_args)
-                .await
-                .map_err(smb_error)?;
+            let (resource, resolved_path) =
+                client.create_file_resolved(&path, &directory_args).await?;
             let physical_target = target_from_unc(&resolved_path)?;
-            let is_dfs_root = client
-                .get_tree(&resolved_path)
-                .await
-                .map_err(smb_error)?
-                .is_dfs_root()
-                .map_err(smb_error)?;
+            let is_dfs_root = client.get_tree(&resolved_path).await?.is_dfs_root()?;
             let Resource::Directory(directory) = resource else {
-                return Err(Error::Backend(format!("{target} is not a directory")));
+                return Err(Error::Backend(format!("{target} is not a directory")).into());
             };
             let directory = Arc::new(directory);
             let query_buf_size = directory.max_transact_size().clamp(64 * 1024, 1024 * 1024);
@@ -376,16 +537,20 @@ impl Backend for SmbBackend {
                 "*",
                 query_buf_size,
             )
-            .await
-            .map_err(smb_error)?;
+            .await?;
             let mut listing = DirectoryListing::default();
             while let Some(item) = stream.next().await {
                 let item = match item {
                     Ok(item) => item,
                     Err(error) => {
+                        let failure = Failure::from(error);
+                        // Nothing listed yet: list again on a new connection.
+                        if listing.entries.is_empty() && failure.connection_lost() {
+                            return Err(failure);
+                        }
                         listing.issues.push(DirectoryIssue {
                             target: target.clone(),
-                            message: smb_error(error).to_string(),
+                            message: failure.into_error().to_string(),
                         });
                         break;
                     }
@@ -449,14 +614,13 @@ impl Backend for SmbBackend {
                     message: smb_error(error).to_string(),
                 });
             }
-            Ok(listing)
+            Ok::<_, Failure>(listing)
         })
         .await
     }
 
     async fn read_file(&self, target: &Target, max_bytes: u64) -> Result<Vec<u8>> {
-        self.bounded(target, async {
-            let (client, path) = self.connect(target).await?;
+        self.on_host(target, |client, path| async move {
             let args = FileCreateArgs::make_open_existing(
                 FileAccessMask::new()
                     .with_file_read_data(true)
@@ -467,15 +631,16 @@ impl Backend for SmbBackend {
                     .with_non_directory_file(true)
                     .with_open_reparse_point(true),
             );
-            let resource = client.create_file(&path, &args).await.map_err(smb_error)?;
+            let resource = client.create_file(&path, &args).await?;
             let Resource::File(file) = resource else {
-                return Err(Error::Backend(format!("{target} is not a file")));
+                return Err(Error::Backend(format!("{target} is not a file")).into());
             };
-            let len = file.get_len().await.map_err(smb_error)?;
+            let len = file.get_len().await?;
             if len > max_bytes {
                 return Err(Error::Limit(format!(
                     "{target} exceeds read limit of {max_bytes} bytes"
-                )));
+                ))
+                .into());
             }
             let max_chunk = (file.max_read_size() as usize).clamp(64 * 1024, 1024 * 1024);
             let initial_cap = usize::try_from(len.min(max_bytes).min(1024 * 1024)).unwrap_or(0);
@@ -491,8 +656,7 @@ impl Backend for SmbBackend {
                 bytes.resize(offset + remaining, 0);
                 let read = file
                     .read_at(&mut bytes[offset..offset + remaining], offset as u64)
-                    .await
-                    .map_err(smb_error)?;
+                    .await?;
                 bytes.truncate(offset + read);
                 if read == 0 {
                     break;
@@ -500,7 +664,8 @@ impl Backend for SmbBackend {
                 if bytes.len() as u64 > max_bytes {
                     return Err(Error::Limit(format!(
                         "{target} grew beyond read limit of {max_bytes} bytes"
-                    )));
+                    ))
+                    .into());
                 }
                 // On regular disk files, a short read that already satisfies
                 // the reported file length indicates EOF without an extra RTT.
@@ -508,30 +673,28 @@ impl Backend for SmbBackend {
                     break;
                 }
             }
-            file.close().await.map_err(smb_error)?;
-            Ok(bytes)
+            file.close().await?;
+            Ok::<_, Failure>(bytes)
         })
         .await
     }
 
     async fn can_read(&self, target: &Target) -> Result<bool> {
-        self.bounded(target, async {
-            let (client, path) = self.connect(target).await?;
+        self.on_host(target, |client, path| async move {
             let args =
                 FileCreateArgs::make_open_existing(FileAccessMask::new().with_file_read_data(true))
                     .with_options(CreateOptions::new().with_open_reparse_point(true));
-            let resource = client.create_file(&path, &args).await.map_err(smb_error)?;
-            handle(&resource).close().await.map_err(smb_error)?;
-            Ok(true)
+            let resource = client.create_file(&path, &args).await?;
+            handle(&resource).close().await?;
+            Ok::<_, Failure>(true)
         })
         .await
     }
 
     async fn shares(&self, host: &str) -> Result<Vec<Share>> {
-        self.bounded(host, async {
-            let target = Target::smb(host, "IPC$", "")?;
-            let (client, _) = self.connect(&target).await?;
-            rpc::list_shares(&client, host).await
+        let target = Target::smb(host, "IPC$", "")?;
+        self.on_host(&target, |client, _| async move {
+            Ok::<_, Failure>(rpc::list_shares(&client, host).await?)
         })
         .await
     }
@@ -542,13 +705,7 @@ impl Backend for SmbBackend {
         let Some(released) = self.hosts.write().await.remove(&host.to_lowercase()) else {
             return;
         };
-        // Detached, with the same deadline as `close`: the scanner's coordinator
-        // never waits on a slow server. A failed close only loses a connection
-        // the scan no longer needs.
-        let deadline = self.options.timeout;
-        tokio::spawn(async move {
-            let _ = tokio::time::timeout(deadline, released.client.close()).await;
-        });
+        self.close_detached(released);
     }
 }
 
@@ -568,6 +725,47 @@ mod tests {
         assert_eq!(
             modified(-1),
             UNIX_EPOCH.checked_sub(Duration::from_nanos(1))
+        );
+    }
+    #[test]
+    fn dropped_connections_and_sessions_are_reconnected() {
+        use std::io::{Error as IoError, ErrorKind};
+        let lost = |error: smb::Error| Failure::from(error).connection_lost();
+        assert!(lost(smb::Error::ConnectionStopped));
+        assert!(lost(smb::Error::TransportError(
+            TransportError::NotConnected
+        )));
+        assert!(lost(smb::Error::IoError(IoError::from(
+            ErrorKind::ConnectionReset
+        ))));
+        assert!(lost(smb::Error::UnexpectedMessageStatus(SESSION_EXPIRED)));
+        assert!(lost(smb::Error::UnexpectedMessageStatus(SESSION_DELETED)));
+        assert!(lost(smb::Error::UnexpectedMessageStatus(
+            SHARE_DISCONNECTED
+        )));
+        assert!(lost(smb::Error::SignatureVerificationFailed));
+        // A host that is down or refuses access gains nothing from another try.
+        assert!(!lost(smb::Error::IoError(IoError::from(
+            ErrorKind::ConnectionRefused
+        ))));
+        assert!(!lost(smb::Error::TransportError(TransportError::Timeout(
+            Duration::from_secs(30)
+        ))));
+        assert!(!lost(smb::Error::UnexpectedMessageStatus(
+            Status::AccessDenied as u32
+        )));
+        assert!(!Failure::from(Error::Timeout("op".into())).connection_lost());
+    }
+    #[test]
+    fn a_kerberos_ticket_turned_away_is_recognised() {
+        assert!(
+            Failure::from(smb::Error::UnexpectedMessageStatus(MORE_PROCESSING))
+                .kerberos_turned_away()
+        );
+        assert!(!Failure::from(smb::Error::ConnectionStopped).kerberos_turned_away());
+        assert!(
+            !Failure::from(smb::Error::UnexpectedMessageStatus(SESSION_EXPIRED))
+                .kerberos_turned_away()
         );
     }
 }
