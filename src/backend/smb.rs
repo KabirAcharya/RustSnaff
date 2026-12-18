@@ -245,12 +245,23 @@ impl SmbBackend {
         loop {
             let host_client = self.host(host).await?;
             let attempt = self.bounded(target, async {
-                let unc = self.open_share(&host_client, target).await?;
-                op(host_client.client.clone(), unc).await
+                let unc = self
+                    .open_share(&host_client, target)
+                    .await
+                    .map_err(|failure| Attempt {
+                        failure,
+                        opened: false,
+                    })?;
+                op(host_client.client.clone(), unc)
+                    .await
+                    .map_err(|failure| Attempt {
+                        failure,
+                        opened: true,
+                    })
             });
-            let failure = match attempt.await {
+            let Attempt { failure, opened } = match attempt.await {
                 Ok(value) => return Ok(value),
-                Err(failure) => failure,
+                Err(attempt) => attempt,
             };
             if !fell_back
                 && !host_client.ntlm
@@ -259,7 +270,7 @@ impl SmbBackend {
             {
                 fell_back = true;
                 self.ntlm_hosts().insert(host.to_lowercase());
-            } else if !reconnected && failure.connection_lost() {
+            } else if !reconnected && failure.connection_lost(opened) {
                 reconnected = true;
             } else {
                 return Err(failure.into_error());
@@ -345,6 +356,20 @@ impl SmbBackend {
     }
 }
 
+/// A failed attempt at an operation, and whether its share was opened first.
+struct Attempt {
+    failure: Failure,
+    opened: bool,
+}
+impl From<Error> for Attempt {
+    fn from(error: Error) -> Self {
+        Self {
+            failure: Failure::Other(error),
+            opened: false,
+        }
+    }
+}
+
 /// An SMB operation's failure, kept typed until the backend has decided
 /// whether a new connection could succeed.
 enum Failure {
@@ -377,16 +402,17 @@ impl Failure {
 
     /// The server dropped the connection or the session under it: closed it
     /// while idle (Windows after 15 minutes), reset it, or expired or deleted
-    /// the session or tree. A reply that fails its signature check counts too:
-    /// a server cannot sign for a session it has already deleted.
-    fn connection_lost(&self) -> bool {
+    /// the session or tree. Once the share was `opened`, a reply that fails
+    /// its signature check counts too: a server cannot sign for a session it
+    /// has already deleted. While a session is being set up, the same failure
+    /// stays an error: it is what tampering looks like.
+    fn connection_lost(&self, opened: bool) -> bool {
         let Self::Smb(error) = self else {
             return false;
         };
         match error.as_ref() {
+            smb::Error::TranformFailed(_) | smb::Error::SignatureVerificationFailed => opened,
             smb::Error::ConnectionStopped
-            | smb::Error::TranformFailed(_)
-            | smb::Error::SignatureVerificationFailed
             | smb::Error::TransportError(TransportError::NotConnected) => true,
             smb::Error::IoError(error)
             | smb::Error::TransportError(TransportError::IoError(error)) => io_lost(error),
@@ -545,7 +571,7 @@ impl Backend for SmbBackend {
                     Err(error) => {
                         let failure = Failure::from(error);
                         // Nothing listed yet: list again on a new connection.
-                        if listing.entries.is_empty() && failure.connection_lost() {
+                        if listing.entries.is_empty() && failure.connection_lost(true) {
                             return Err(failure);
                         }
                         listing.issues.push(DirectoryIssue {
@@ -730,7 +756,7 @@ mod tests {
     #[test]
     fn dropped_connections_and_sessions_are_reconnected() {
         use std::io::{Error as IoError, ErrorKind};
-        let lost = |error: smb::Error| Failure::from(error).connection_lost();
+        let lost = |error: smb::Error| Failure::from(error).connection_lost(true);
         assert!(lost(smb::Error::ConnectionStopped));
         assert!(lost(smb::Error::TransportError(
             TransportError::NotConnected
@@ -754,7 +780,10 @@ mod tests {
         assert!(!lost(smb::Error::UnexpectedMessageStatus(
             Status::AccessDenied as u32
         )));
-        assert!(!Failure::from(Error::Timeout("op".into())).connection_lost());
+        assert!(!Failure::from(Error::Timeout("op".into())).connection_lost(true));
+        // During session setup a bad signature is an error, never retried.
+        assert!(!Failure::from(smb::Error::SignatureVerificationFailed).connection_lost(false));
+        assert!(Failure::from(smb::Error::ConnectionStopped).connection_lost(false));
     }
     #[test]
     fn a_kerberos_ticket_turned_away_is_recognised() {
