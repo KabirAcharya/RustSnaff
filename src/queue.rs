@@ -122,7 +122,10 @@ impl<T: Serialize + DeserializeOwned> PendingQueue<T> {
         self.cursor = self.read;
         self.count -= 1;
         if self.count == 0 {
+            // Truncating leaves the file position where it was: rewind it, or
+            // the next record lands past a hole that reads back as zeros.
             file.set_len(0)?;
+            file.seek(SeekFrom::Start(0))?;
             self.read = 0;
             self.write = 0;
             self.cursor = 0;
@@ -152,6 +155,20 @@ mod tests {
         assert!(q.is_empty());
         q.push(99).unwrap();
         assert_eq!(q.pop().unwrap(), Some(99));
+    }
+    #[test]
+    fn a_spool_emptied_by_pop_is_reused_from_its_start() {
+        let mut q = PendingQueue::new(1, 1024);
+        for round in 0u64..3 {
+            // One in memory, two spilled; popping all empties the spool.
+            for x in 0..3 {
+                q.push(round * 10 + x).unwrap();
+            }
+            for x in 0..3 {
+                assert_eq!(q.pop().unwrap(), Some(round * 10 + x));
+            }
+            assert!(q.is_empty());
+        }
     }
     #[test]
     fn full_spool_returns_error_without_waiting() {
