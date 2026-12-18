@@ -41,6 +41,9 @@ interface, and real Samba interoperability exposed additional problems:
   Transport cancellation covers an already-started socket write and receive
   callback as well as waiting for the next message. A pending-write regression
   test checks that shutdown finishes after the write has actually started.
+* A first QUERY_DIRECTORY answered STATUS_NO_SUCH_FILE (a directory with no
+  matching entries, such as an empty share root without "." or "..") ends the
+  listing like STATUS_NO_MORE_FILES instead of failing it.
 * Expose `file_attributes()`, `max_read_size()`, and `max_transact_size()` on
   `ResourceHandle` so callers avoid an extra `QUERY_INFO` round-trip after
   `CREATE` and size SMB2 `READ` / `QUERY_DIRECTORY` buffers up to negotiated

@@ -8,6 +8,9 @@ use smb_msg::*;
 use std::ops::{Deref, DerefMut};
 use std::time::Duration;
 
+/// STATUS_NO_SUCH_FILE, which `smb_msg::Status` does not name.
+const STATUS_NO_SUCH_FILE: u32 = 0xC000_000F;
+
 /// A directory resource on the server.
 /// This is used to query the directory for its contents,
 /// and may not be created directly -- but via [Resource][super::Resource], opened
@@ -84,6 +87,12 @@ impl Directory {
             Ok(res) => res,
             Err(Error::UnexpectedMessageStatus(Status::U32_NO_MORE_FILES)) => {
                 log::debug!("No more files in directory");
+                return Ok(vec![]);
+            }
+            // The first query of a directory with no matching entries, such as
+            // an empty share root, which has no "." or ".." (MS-FSA 2.1.5.6.3).
+            Err(Error::UnexpectedMessageStatus(STATUS_NO_SUCH_FILE)) => {
+                log::debug!("No matching files in directory");
                 return Ok(vec![]);
             }
             Err(Error::UnexpectedMessageStatus(Status::U32_INFO_LENGTH_MISMATCH)) => {
