@@ -44,6 +44,8 @@ struct MemoryBackend {
     started: Notify,
     /// Each backend call's host (lowercase) in order, and whether it was a release.
     calls: Mutex<Vec<(String, bool)>>,
+    /// Share enumerations and directory listings, in order.
+    log: Mutex<Vec<String>>,
 }
 
 impl MemoryBackend {
@@ -147,6 +149,7 @@ impl Backend for MemoryBackend {
     }
 
     async fn list_dir(&self, target: &Target) -> Result<DirectoryListing> {
+        self.log.lock().unwrap().push(format!("list {target}"));
         Ok(DirectoryListing {
             entries: self.read_dir(target).await?,
             issues: self
@@ -163,6 +166,7 @@ impl Backend for MemoryBackend {
     }
 
     async fn shares(&self, host: &str) -> Result<Vec<Share>> {
+        self.log.lock().unwrap().push(format!("shares {host}"));
         self.calls
             .lock()
             .unwrap()
@@ -937,5 +941,51 @@ async fn each_host_is_released_once_after_its_last_work() {
             );
         }
         assert_eq!(calls.iter().filter(|(_, release)| *release).count(), 3);
+    }
+}
+
+#[tokio::test]
+async fn a_hosts_shares_are_listed_before_the_next_host_is_enumerated() {
+    let mut backend = MemoryBackend::default();
+    let hosts = ["h1.example.test", "h2.example.test", "h3.example.test"];
+    for host in hosts {
+        let share = Share {
+            host: host.into(),
+            name: "files".into(),
+            remark: String::new(),
+            kind: 0,
+        };
+        populate_tree(&mut backend, share.target(), 1);
+        backend.shares.insert(host.into(), vec![share]);
+    }
+    let plan = ScanPlan {
+        hosts: hosts.iter().map(|h| h.to_string()).collect(),
+        ..Default::default()
+    };
+    let backend = Arc::new(backend);
+    let scanner = scanner(tiny_queues()).with_backend(backend.clone());
+    let report = timeout(
+        DEADLINE,
+        scanner.scan_plan(plan, CancellationToken::new(), |_| {}),
+    )
+    .await
+    .expect("scan exceeded 10 seconds")
+    .unwrap();
+    assert!(report.errors.is_empty(), "{:?}", report.errors);
+
+    // Servers close idle connections (Windows after 15 minutes): a share
+    // queued behind the rest of a domain's hosts would find its host's
+    // connection gone.
+    let log = backend.log.lock().unwrap().clone();
+    let at = |entry: &str| {
+        log.iter()
+            .position(|e| e == entry)
+            .unwrap_or_else(|| panic!("{entry} missing from {log:?}"))
+    };
+    for pair in hosts.windows(2) {
+        assert!(
+            at(&format!(r"list \\{}\files", pair[0])) < at(&format!("shares {}", pair[1])),
+            "{log:?}"
+        );
     }
 }

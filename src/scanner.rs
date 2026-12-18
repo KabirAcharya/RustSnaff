@@ -221,10 +221,13 @@ impl Scanner {
             classifiers: Arc::new(tokio::sync::Semaphore::new(cpu_count)),
         });
         let disk = self.config.max_pending_disk_bytes;
+        // One queue per stage, plus hosts still to enumerate (`HOST_QUEUE`),
+        // which the share stage takes only when no share is waiting.
         let mut queues = [
             PendingQueue::new(self.config.max_share_queue, disk),
             PendingQueue::new(self.config.max_tree_queue, disk),
             PendingQueue::new(self.config.max_file_queue, disk),
+            PendingQueue::new(self.config.max_share_queue, disk),
         ];
         let mut seen: HashSet<WorkKey> = HashSet::new();
         let mut host_work = HostWork::default();
@@ -276,7 +279,9 @@ impl Scanner {
                 let mut selected = None;
                 for offset in 0..3 {
                     let stage = (next_stage + offset) % 3;
-                    if active[stage] < caps[stage] && !queues[stage].is_empty() {
+                    let waiting =
+                        !queues[stage].is_empty() || (stage == 0 && !queues[HOST_QUEUE].is_empty());
+                    if active[stage] < caps[stage] && waiting {
                         selected = Some(stage);
                         break;
                     }
@@ -285,7 +290,16 @@ impl Scanner {
                     break;
                 };
                 next_stage = (stage + 1) % 3;
-                let work = queues[stage].pop()?.expect("nonempty coordinator queue");
+                // A host's shares are listed before the next host is enumerated,
+                // while its connection is fresh. Taking hosts first would list
+                // every share only after the whole domain was enumerated, by
+                // when servers have closed the idle connections.
+                let queue = if stage == 0 && queues[0].is_empty() {
+                    HOST_QUEUE
+                } else {
+                    stage
+                };
+                let work = queues[queue].pop()?.expect("nonempty coordinator queue");
                 active[stage] += 1;
                 tasks.push(run_work(context.clone(), work, op_duration));
             }
@@ -572,12 +586,24 @@ enum Work {
         depth: usize,
     },
 }
+/// The coordinator's queue of hosts still to enumerate; their work runs in the
+/// share stage (0).
+const HOST_QUEUE: usize = 3;
+
 impl Work {
+    /// The stage whose thread cap the work counts against.
     fn stage(&self) -> usize {
         match self {
             Self::Host { .. } | Self::OpenShare { .. } => 0,
             Self::Inspect { .. } | Self::Directory { .. } => 1,
             _ => 2,
+        }
+    }
+    /// The coordinator queue the work waits in.
+    fn queue(&self) -> usize {
+        match self {
+            Self::Host { .. } => HOST_QUEUE,
+            _ => self.stage(),
         }
     }
     fn target(&self) -> Option<&Target> {
@@ -638,14 +664,14 @@ impl Work {
     }
 }
 fn enqueue(
-    queues: &mut [PendingQueue<Work>; 3],
+    queues: &mut [PendingQueue<Work>; 4],
     seen: &mut HashSet<WorkKey>,
     host_work: &mut HostWork,
     work: Work,
 ) -> Result<()> {
     if seen.insert(work.key()) {
         host_work.add(&work);
-        queues[work.stage()].push(work)?;
+        queues[work.queue()].push(work)?;
     }
     Ok(())
 }
