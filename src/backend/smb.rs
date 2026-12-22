@@ -17,10 +17,10 @@ use smb::{
 use std::{
     collections::{HashMap, HashSet},
     future::Future,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
-use tokio::sync::{OnceCell, RwLock};
+use tokio::sync::OnceCell;
 
 #[derive(Debug, Clone)]
 pub struct SmbOptions {
@@ -47,6 +47,21 @@ struct HostClient {
     shares: RwLock<HashMap<String, Arc<OnceCell<()>>>>,
     /// Authenticates over NTLM: the host turned away the Kerberos ticket.
     ntlm: bool,
+}
+
+// The host and share maps use `std::sync` locks, held for a few lines and
+// never across an await. An async lock here can deadlock the scan: the
+// scanner's coordinator polls every operation inside one task and, between
+// polls, releases hosts through this backend. Since tokio's FIFO change for
+// exhausted co-operative budgets, a `read()` can take its permit and still
+// return `Pending`, so an operation the coordinator is not polling holds the
+// lock while the coordinator waits on it for good.
+fn read<T>(lock: &RwLock<T>) -> RwLockReadGuard<'_, T> {
+    lock.read().unwrap_or_else(|e| e.into_inner())
+}
+
+fn write<T>(lock: &RwLock<T>) -> RwLockWriteGuard<'_, T> {
+    lock.write().unwrap_or_else(|e| e.into_inner())
 }
 
 /// Fast ASCII-lowercase lookup helper for `HashMap<String, V>` avoiding heap
@@ -141,11 +156,8 @@ impl SmbBackend {
             return Err(Error::Config("invalid SMB host".into()));
         }
         // Fast read-lock path for already-known hosts.
-        {
-            let hosts = self.hosts.read().await;
-            if let Some(existing) = get_ascii_ci(&hosts, host) {
-                return Ok(existing.clone());
-            }
+        if let Some(existing) = get_ascii_ci(&read(&self.hosts), host) {
+            return Ok(existing.clone());
         }
         let ntlm = self.ntlm_hosts().contains(&host.to_lowercase());
         let config = if ntlm {
@@ -161,8 +173,7 @@ impl SmbBackend {
                 .get_or_try_init(|| async { self.client_config(&self.auth) })
                 .await?
         };
-        let mut hosts = self.hosts.write().await;
-        Ok(hosts
+        Ok(write(&self.hosts)
             .entry(host.to_lowercase())
             .or_insert_with(|| {
                 Arc::new(HostClient {
@@ -188,21 +199,14 @@ impl SmbBackend {
             .with_path(path);
 
         // Fast read-lock path: share already has an initialized OnceCell.
-        let cell = {
-            let shares = host_client.shares.read().await;
-            if let Some(existing) = get_ascii_ci(&shares, share) {
-                if existing.initialized() {
-                    return Ok(unc);
-                }
-                existing.clone()
-            } else {
-                drop(shares);
-                let mut shares = host_client.shares.write().await;
-                shares
-                    .entry(share.to_lowercase())
-                    .or_insert_with(|| Arc::new(OnceCell::new()))
-                    .clone()
-            }
+        let known = get_ascii_ci(&read(&host_client.shares), share).cloned();
+        let cell = match known {
+            Some(existing) if existing.initialized() => return Ok(unc),
+            Some(existing) => existing,
+            None => write(&host_client.shares)
+                .entry(share.to_lowercase())
+                .or_insert_with(|| Arc::new(OnceCell::new()))
+                .clone(),
         };
 
         cell.get_or_try_init(|| async {
@@ -275,7 +279,7 @@ impl SmbBackend {
             } else {
                 return Err(failure.into_error());
             }
-            self.evict(host, &host_client).await;
+            self.evict(host, &host_client);
         }
     }
 
@@ -291,10 +295,10 @@ impl SmbBackend {
 
     /// Drop `stale` if it is still the host's client. Operations that already
     /// replaced it keep their new connection.
-    async fn evict(&self, host: &str, stale: &Arc<HostClient>) {
+    fn evict(&self, host: &str, stale: &Arc<HostClient>) {
         let key = host.to_lowercase();
         let removed = {
-            let mut hosts = self.hosts.write().await;
+            let mut hosts = write(&self.hosts);
             if hosts
                 .get(&key)
                 .is_some_and(|current| Arc::ptr_eq(current, stale))
@@ -322,10 +326,7 @@ impl SmbBackend {
     /// Close sessions and transports. Call after outstanding backend operations
     /// complete when embedding the scanner in a long-running process.
     pub async fn close(&self) -> Result<()> {
-        let hosts = {
-            let mut hosts = self.hosts.write().await;
-            std::mem::take(&mut *hosts)
-        };
+        let hosts = std::mem::take(&mut *write(&self.hosts));
         // Detached cleanup tasks keep their finite deadline if the caller
         // cancels close(). Draining the map makes a repeated close idempotent.
         let mut tasks = futures::stream::FuturesUnordered::new();
@@ -728,7 +729,8 @@ impl Backend for SmbBackend {
     /// Close the host's sessions and connection, so a scan of many hosts holds
     /// connections only to hosts it still has work for.
     async fn release(&self, host: &str) {
-        let Some(released) = self.hosts.write().await.remove(&host.to_lowercase()) else {
+        let released = write(&self.hosts).remove(&host.to_lowercase());
+        let Some(released) = released else {
             return;
         };
         self.close_detached(released);
@@ -738,6 +740,33 @@ impl Backend for SmbBackend {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The scanner's coordinator releases hosts between polls of the
+    /// operations it runs. A host lookup polled after the task's co-operative
+    /// budget ran out must not leave the host map locked while nobody polls it.
+    #[tokio::test]
+    async fn an_unpolled_host_lookup_never_blocks_a_release() {
+        let auth = AuthConfig {
+            mode: AuthMode::Anonymous,
+            ..AuthConfig::default()
+        };
+        let backend = SmbBackend::new(auth, SmbOptions::default()).unwrap();
+        let mut lookup = std::pin::pin!(backend.host("server.example.test"));
+        std::future::poll_fn(|cx| {
+            while let std::task::Poll::Ready(budget) = tokio::task::coop::poll_proceed(cx) {
+                budget.made_progress();
+            }
+            let _ = lookup.as_mut().poll(cx);
+            std::task::Poll::Ready(())
+        })
+        .await;
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            backend.release("other.example.test"),
+        )
+        .await
+        .expect("a release waited on a host lookup nobody polls");
+    }
     #[test]
     fn zero_timeout_rejected() {
         let options = SmbOptions {
