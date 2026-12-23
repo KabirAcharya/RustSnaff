@@ -18,6 +18,9 @@ pub enum Error {
     Limit(String),
     #[error("directory discovery: {0}")]
     Discovery(String),
+    /// A defect: an operation panicked. Only that operation is lost.
+    #[error("{0}")]
+    Panicked(String),
 }
 
 pub type Result<T> = std::result::Result<T, Error>;

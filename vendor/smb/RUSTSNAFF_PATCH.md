@@ -44,6 +44,11 @@ interface, and real Samba interoperability exposed additional problems:
 * A first QUERY_DIRECTORY answered STATUS_NO_SUCH_FILE (a directory with no
   matching entries, such as an empty share root without "." or "..") ends the
   listing like STATUS_NO_MORE_FILES instead of failing it.
+* A client lists a connection only once it is negotiated, and callers that need
+  the same new connection take turns making it. Upstream listed it first, so a
+  concurrent caller, or one following a caller that timed out, got a half-made
+  connection and panicked in `Connection::authenticate`, which now returns an
+  error for one.
 * Expose `file_attributes()`, `max_read_size()`, and `max_transact_size()` on
   `ResourceHandle` so callers avoid an extra `QUERY_INFO` round-trip after
   `CREATE` and size SMB2 `READ` / `QUERY_DIRECTORY` buffers up to negotiated

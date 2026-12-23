@@ -9,7 +9,7 @@ use rustsnaff::backend::CompositeBackend;
 use rustsnaff::backend::local::LocalBackend;
 use rustsnaff::backend::smb::{SmbBackend, SmbOptions};
 use rustsnaff::scanner::{ScanPlan, Scanner};
-use rustsnaff::{Activity, CancellationToken, ScanConfig, ScanEvent};
+use rustsnaff::{Activity, CancellationToken, ScanConfig, ScanEvent, Target};
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -42,6 +42,51 @@ async fn servers() -> u16 {
     port
 }
 
+/// A backend for loopback servers on `port`.
+fn backend(port: u16, timeout: Duration) -> Arc<CompositeBackend> {
+    let auth = AuthConfig {
+        mode: AuthMode::Ntlm,
+        username: Some("scanner".into()),
+        domain: Some("EXAMPLE.TEST".into()),
+        password: Some("synthetic".into()),
+        ..AuthConfig::default()
+    };
+    let options = SmbOptions {
+        port,
+        timeout,
+        ..SmbOptions::default()
+    };
+    Arc::new(CompositeBackend {
+        local: LocalBackend,
+        remote: Arc::new(SmbBackend::new(auth, options).unwrap()),
+    })
+}
+
+/// Operations that need the same host at once, or after another gave up on
+/// connecting to it, must not be handed its half-made connection.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn operations_sharing_a_host_that_never_answers_all_time_out() {
+    let port = servers().await;
+    let config = ScanConfig {
+        max_threads: 3,
+        operation_timeout_secs: 5,
+        ..ScanConfig::default()
+    };
+    let targets: Vec<Target> = (0..6)
+        .map(|i| Target::smb("127.0.0.2", format!("share{i}"), "").unwrap())
+        .collect();
+    let report = Scanner::new(config)
+        .unwrap()
+        .with_backend(backend(port, Duration::from_millis(500)))
+        .scan(targets.clone())
+        .await
+        .unwrap();
+    assert_eq!(report.errors.len(), targets.len(), "{:?}", report.errors);
+    for issue in &report.errors {
+        assert!(issue.message.contains("timed out"), "{}", issue.message);
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_scan_of_failing_hosts_finishes() {
     let port = servers().await;
@@ -51,22 +96,6 @@ async fn a_scan_of_failing_hosts_finishes() {
     hosts.sort_by_key(|host| host.len() % 7);
     // The stall this guards against came in roughly one scan in three.
     for round in 0..5 {
-        let auth = AuthConfig {
-            mode: AuthMode::Ntlm,
-            username: Some("scanner".into()),
-            domain: Some("EXAMPLE.TEST".into()),
-            password: Some("synthetic".into()),
-            ..AuthConfig::default()
-        };
-        let options = SmbOptions {
-            port,
-            timeout: Duration::from_secs(2),
-            ..SmbOptions::default()
-        };
-        let backend = Arc::new(CompositeBackend {
-            local: LocalBackend,
-            remote: Arc::new(SmbBackend::new(auth, options).unwrap()),
-        });
         let config = ScanConfig {
             max_threads: 20,
             operation_timeout_secs: 2,
@@ -76,7 +105,7 @@ async fn a_scan_of_failing_hosts_finishes() {
         let activity = Activity::new();
         let scanner = Scanner::new(config)
             .unwrap()
-            .with_backend(backend)
+            .with_backend(backend(port, Duration::from_secs(2)))
             .with_activity(activity.clone());
         // What a caller watching the scan sees while it runs.
         let watcher = {

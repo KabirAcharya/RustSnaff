@@ -524,12 +524,10 @@ impl Connection {
     /// ## Notes:
     /// * Use the [`ConnectionConfig`] to configure authentication options.
     pub async fn authenticate(&self, identity: sspi::AuthIdentity) -> crate::Result<Session> {
-        let session = Session::create(
-            identity,
-            &self.handler,
-            self.handler.conn_info.get().unwrap(),
-        )
-        .await?;
+        let conn_info = self.handler.conn_info.get().ok_or_else(|| {
+            Error::InvalidState("Connection must be negotiated before authenticating.".into())
+        })?;
+        let session = Session::create(identity, &self.handler, conn_info).await?;
         let session_handler = session.handler.weak();
         self.handler
             .sessions
@@ -796,7 +794,12 @@ impl MessageHandler for ConnectionMessageHandler {
 
     #[maybe_async]
     async fn recvo(&self, options: ReceiveOptions<'_>) -> crate::Result<IncomingMessage> {
-        let msg = self.worker.get().unwrap().receive(&options).await?;
+        let msg = self
+            .worker
+            .get()
+            .ok_or_else(|| Error::InvalidState("Worker is uninitialized".into()))?
+            .receive(&options)
+            .await?;
 
         // Command matching (if needed).
         if let Some(cmd) = options.cmd

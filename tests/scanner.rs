@@ -32,6 +32,7 @@ struct Node {
     modified: Option<SystemTime>,
     denied: bool,
     blocked: bool,
+    panics: bool,
 }
 
 #[derive(Default)]
@@ -59,6 +60,7 @@ impl MemoryBackend {
                 modified: None,
                 denied: false,
                 blocked: false,
+                panics: false,
             },
         );
     }
@@ -73,6 +75,7 @@ impl MemoryBackend {
                 modified: None,
                 denied: false,
                 blocked: false,
+                panics: false,
             },
         );
     }
@@ -121,6 +124,7 @@ impl Backend for MemoryBackend {
     async fn read_dir(&self, target: &Target) -> Result<Vec<Entry>> {
         self.called(target);
         let node = self.node(target)?;
+        assert!(!node.panics, "fixture panic");
         if node.denied {
             return Err(permission_denied());
         }
@@ -670,6 +674,30 @@ async fn timed_out_operation_is_dropped_and_other_targets_finish() {
     assert!(report.errors[0].message.contains("timed out"));
     assert_eq!(backend.active_waits.load(Ordering::SeqCst), 0);
     assert!(!report.statistics.cancelled);
+}
+
+#[tokio::test]
+async fn a_panicking_operation_is_an_issue_and_the_scan_goes_on() {
+    let mut backend = MemoryBackend::default();
+    let bad = remote("bad");
+    backend.directory(bad.clone(), Vec::new());
+    backend.nodes.get_mut(&bad).unwrap().panics = true;
+    let good = remote("good");
+    let expected = populate_tree(&mut backend, good.clone(), 2);
+    let scanner = scanner(tiny_queues()).with_backend(Arc::new(backend));
+    let report = timeout(DEADLINE, scanner.scan(vec![bad.clone(), good]))
+        .await
+        .expect("scan exceeded 10 seconds")
+        .expect("one operation's panic ended the scan");
+    assert_eq!(report.findings.len(), expected);
+    assert_eq!(report.errors.len(), 1, "{:?}", report.errors);
+    let issue = &report.errors[0];
+    assert_eq!(issue.path.as_ref(), Some(&bad));
+    assert!(
+        issue.message.contains("panicked: fixture panic"),
+        "{}",
+        issue.message
+    );
 }
 
 #[tokio::test]

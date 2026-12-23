@@ -13,12 +13,14 @@ use crate::{
     rules::{EvalConfig, FileContext, RuleError, RuleMatch, RuleSet, Triage},
     sccm,
 };
-use futures::{StreamExt, stream::FuturesUnordered};
+use futures::{FutureExt, StreamExt, stream::FuturesUnordered};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
+    any::Any,
     borrow::Cow,
     collections::{BTreeMap, HashMap, HashSet},
+    panic::AssertUnwindSafe,
     path::{Path, PathBuf},
     sync::Arc,
     time::{Duration, Instant, SystemTime},
@@ -460,20 +462,37 @@ impl Scanner {
     }
 }
 
+/// Run one operation within its time limit. Every operation runs in the
+/// coordinator's own task, so a panic is caught here: it becomes the
+/// operation's error instead of ending the scan.
 async fn run_work(
     context: Arc<WorkerContext>,
     work: Work,
     duration: Duration,
 ) -> (Work, Result<WorkOutput>) {
-    let result = context
+    let operation = AssertUnwindSafe(execute(&context, &work)).catch_unwind();
+    let result = match context
         .activity
-        .track(
-            work.label(),
-            tokio::time::timeout(duration, execute(&context, &work)),
-        )
+        .track(work.label(), tokio::time::timeout(duration, operation))
         .await
-        .unwrap_or_else(|_| Err(Error::Timeout(work.label())));
+    {
+        Ok(Ok(result)) => result,
+        Ok(Err(panic)) => Err(Error::Panicked(format!(
+            "{} panicked: {}",
+            work.label(),
+            panic_message(panic.as_ref())
+        ))),
+        Err(_) => Err(Error::Timeout(work.label())),
+    };
     (work, result)
+}
+
+fn panic_message(panic: &(dyn Any + Send)) -> &str {
+    panic
+        .downcast_ref::<&str>()
+        .copied()
+        .or_else(|| panic.downcast_ref::<String>().map(String::as_str))
+        .unwrap_or("no message")
 }
 
 fn normalize_local(path: &Path) -> Result<PathBuf> {

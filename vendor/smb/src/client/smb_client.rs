@@ -67,6 +67,9 @@ pub struct Client {
     /// Server Name + [RDMA|NONE] => [`ClientConnectionInfo`]
     // It's quite common to have one connection for RDMA, and one for TCP,
     connections: RwLock<HashMap<IpAddr, ClientConnectionInfo>>,
+    /// A lock per address, held while connecting to it: callers that need the
+    /// same new connection take turns, and all but the first find it made.
+    connecting: Mutex<HashMap<IpAddr, Arc<Mutex<()>>>>,
     /// shares (trees) that are currently connected.
     share_connects: Mutex<HashMap<UncPath, ClientConectedTree>>,
 }
@@ -107,6 +110,7 @@ impl Client {
             config,
             resolved_servers: Default::default(),
             connections: Default::default(),
+            connecting: Default::default(),
             share_connects: Default::default(),
         }
     }
@@ -429,6 +433,21 @@ impl Client {
         server_address: SocketAddr,
         transport: Option<TransportConfig>,
     ) -> crate::Result<Arc<Connection>> {
+        let ip = server_address.ip();
+        let turn = self
+            .connecting
+            .lock()
+            .await?
+            .entry(ip)
+            .or_default()
+            .clone();
+        // Released however this ends, including by a caller that gives up.
+        let _turn = turn.lock().await?;
+        if let Ok(c) = self.get_connection_ip_channel(ip).await {
+            log::debug!("Reusing existing connection to {server}",);
+            return Ok(c);
+        }
+
         log::debug!("Creating new connection to {server}",);
 
         let config = if let Some(transport) = transport {
@@ -444,21 +463,11 @@ impl Client {
 
         let conn = Arc::new(conn);
 
-        // TODO: This is a bit racy
-        if let Ok(c) = self.get_connection_ip_channel(server_address.ip()).await {
-            log::debug!("Reusing existing connection to {server}",);
-            return Ok(c);
-        }
-        self._add_connection(conn.clone(), &server_address.ip())
-            .await?;
-
-        let connect_ok = conn.connect().await;
-
-        if connect_ok.is_err() {
-            let mut connections = self.connections.write().await?;
-            connections.remove(&server_address.ip());
-            connect_ok?;
-        }
+        // Listed only once negotiated. A connection listed earlier would be
+        // handed to other callers half-made, and would stay listed if this
+        // caller gave up waiting for the server.
+        conn.connect().await?;
+        self._add_connection(conn.clone(), &ip).await?;
 
         log::debug!("Successfully connected to {server}",);
 
