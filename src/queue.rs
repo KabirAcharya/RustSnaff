@@ -41,6 +41,9 @@ impl<T: Serialize + DeserializeOwned> PendingQueue<T> {
     pub fn is_empty(&self) -> bool {
         self.memory.is_empty() && self.count == 0
     }
+    pub fn len(&self) -> usize {
+        self.memory.len() + self.count
+    }
     pub fn push(&mut self, value: T) -> Result<()> {
         if self.count == 0 && (self.limit == 0 || self.memory.len() < self.limit) {
             self.memory.push_back(value);

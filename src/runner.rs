@@ -1,4 +1,5 @@
 use crate::{
+    activity::Activity,
     auth::AuthConfig,
     backend::{
         CompositeBackend, Target,
@@ -25,9 +26,23 @@ use tokio_util::sync::CancellationToken;
 /// fast, or forward events to a queue owned by your application. Credentials and
 /// scan state remain per invocation; calls can run concurrently.
 pub async fn run<F>(
+    config: Config,
+    auth: AuthConfig,
+    cancel: CancellationToken,
+    callback: F,
+) -> Result<ScanReport>
+where
+    F: FnMut(ScanEvent) + Send,
+{
+    run_with_activity(config, auth, cancel, Activity::new(), callback).await
+}
+
+/// [`run`], reporting what the scan is doing to `activity`: see [`Activity`].
+pub async fn run_with_activity<F>(
     mut config: Config,
     mut auth: AuthConfig,
     cancel: CancellationToken,
+    activity: Arc<Activity>,
     mut callback: F,
 ) -> Result<ScanReport>
 where
@@ -77,6 +92,7 @@ where
     let needs_directory = discover_computers || discover_dfs || config.domain_user_rules;
     let mut warnings = Vec::new();
     if needs_directory {
+        activity.phase("discovering computers");
         let options = DiscoveryOptions {
             domain: config.target_domain.clone(),
             controller: config.target_dc.clone(),
@@ -138,6 +154,7 @@ where
             )
             .map_err(|e| Error::Rule(e.to_string()))?;
     }
+    activity.phase("applying exclusions");
     filter_targets(
         &mut plan,
         &config.computer_exclusions,
@@ -152,7 +169,9 @@ where
     }
     let network =
         !plan.hosts.is_empty() || plan.targets.iter().any(|p| matches!(p, Target::Smb { .. }));
-    let mut scanner = Scanner::new(config.scan_config())?.with_rules(rules);
+    let mut scanner = Scanner::new(config.scan_config())?
+        .with_rules(rules)
+        .with_activity(activity.clone());
     let mut remote_backend = None;
     if network {
         let remote = SmbBackend::new(
@@ -194,6 +213,7 @@ where
         })
         .await;
     let close_error = if let Some(remote) = remote_backend {
+        activity.phase("closing connections");
         let deadline = if cancel.is_cancelled() {
             Duration::from_secs(2)
         } else {
@@ -224,6 +244,7 @@ where
             report.errors.push(issue);
         }
     }
+    activity.phase("finished");
     callback(ScanEvent::Finished(report.statistics.clone()));
     Ok(report)
 }

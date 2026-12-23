@@ -5,6 +5,7 @@
 //! exactly “no pending work and no in-flight work”, not a timer or idle counter.
 
 use crate::{
+    activity::{Activity, Queued},
     backend::{Backend, Entry, EntryKind, Share, Target, local::LocalBackend},
     config::ScanConfig,
     error::{Error, Result},
@@ -113,6 +114,7 @@ pub struct Scanner {
     config: ScanConfig,
     rules: Arc<RuleSet>,
     backend: Arc<dyn Backend>,
+    activity: Arc<Activity>,
 }
 impl Scanner {
     pub fn new(config: ScanConfig) -> Result<Self> {
@@ -121,10 +123,16 @@ impl Scanner {
             config,
             rules: Arc::new(RuleSet::bundled().map_err(|e| Error::Rule(e.to_string()))?),
             backend: Arc::new(LocalBackend),
+            activity: Activity::new(),
         })
     }
     pub fn with_backend(mut self, backend: Arc<dyn Backend>) -> Self {
         self.backend = backend;
+        self
+    }
+    /// Report what the scan is doing to `activity` (see [`Activity`]).
+    pub fn with_activity(mut self, activity: Arc<Activity>) -> Self {
+        self.activity = activity;
         self
     }
     pub fn with_rules(mut self, rules: RuleSet) -> Self {
@@ -168,6 +176,7 @@ impl Scanner {
         F: FnMut(ScanEvent) + Send,
     {
         self.config.validate()?;
+        self.activity.phase("scanning");
         let started = Instant::now();
         let mut report = ScanReport::default();
         if cancel.is_cancelled() {
@@ -219,6 +228,7 @@ impl Scanner {
             excluded_paths,
             cancel: cancel.clone(),
             classifiers: Arc::new(tokio::sync::Semaphore::new(cpu_count)),
+            activity: self.activity.clone(),
         });
         let disk = self.config.max_pending_disk_bytes;
         // One queue per stage, plus hosts still to enumerate (`HOST_QUEUE`),
@@ -311,6 +321,13 @@ impl Scanner {
                 debug_assert!(queues.iter().all(PendingQueue::is_empty));
                 break;
             }
+            self.activity.queued(Queued {
+                shares: queues[0].len() as u64,
+                directories: queues[1].len() as u64,
+                files: queues[2].len() as u64,
+                hosts: queues[HOST_QUEUE].len() as u64,
+            });
+            self.activity.coordinator("waiting for operations");
             tokio::select! {
                 biased;
                 _ = cancel.cancelled() => {
@@ -319,6 +336,7 @@ impl Scanner {
                 },
                 completed = tasks.next() => {
                     let (work, result) = completed.expect("nonempty in-flight set");
+                    self.activity.coordinator("taking an operation's result");
                     active[work.stage()] -= 1;
                     match result {
                         Err(error) => emit(
@@ -337,7 +355,7 @@ impl Scanner {
                                 && !replicas.insert(replica)
                             {
                                 report.statistics.skipped += 1;
-                                host_work.finish(&work, context.backend.as_ref()).await;
+                                host_work.finish(&work, &context).await;
                                 continue;
                             }
                             for event in output.events {
@@ -423,7 +441,7 @@ impl Scanner {
                         }
                     }
                     // Only now, with the work's children queued and counted.
-                    host_work.finish(&work, context.backend.as_ref()).await;
+                    host_work.finish(&work, &context).await;
                 },
                 _ = progress.tick() => {
                     report.statistics.elapsed_ms = started.elapsed().as_millis().min(u64::MAX as u128) as u64;
@@ -434,6 +452,8 @@ impl Scanner {
         // Dropping futures cancels network waits. Bounded CPU work checks the
         // cancellation token and deadline between rules and KDF operations.
         drop(tasks);
+        self.activity.coordinator("finished");
+        self.activity.phase("finished");
         report.statistics.elapsed_ms = started.elapsed().as_millis().min(u64::MAX as u128) as u64;
         callback(ScanEvent::Finished(report.statistics.clone()));
         Ok(report)
@@ -445,7 +465,12 @@ async fn run_work(
     work: Work,
     duration: Duration,
 ) -> (Work, Result<WorkOutput>) {
-    let result = tokio::time::timeout(duration, execute(&context, &work))
+    let result = context
+        .activity
+        .track(
+            work.label(),
+            tokio::time::timeout(duration, execute(&context, &work)),
+        )
         .await
         .unwrap_or_else(|_| Err(Error::Timeout(work.label())));
     (work, result)
@@ -696,7 +721,7 @@ impl HostWork {
     }
     /// `work` has finished and its children are queued: release its host if
     /// that was the host's last work.
-    async fn finish(&mut self, work: &Work, backend: &dyn Backend) {
+    async fn finish(&mut self, work: &Work, context: &WorkerContext) {
         let Some(host) = work.smb_host() else {
             return;
         };
@@ -707,7 +732,10 @@ impl HostWork {
         *count -= 1;
         if *count == 0 {
             self.0.remove(host.as_ref());
-            backend.release(&host).await;
+            context
+                .activity
+                .coordinator(format!("closing the connection to {host}"));
+            context.backend.release(&host).await;
         }
     }
 }
@@ -740,6 +768,7 @@ struct WorkerContext {
     excluded_paths: Vec<PathBuf>,
     cancel: CancellationToken,
     classifiers: Arc<tokio::sync::Semaphore>,
+    activity: Arc<Activity>,
 }
 impl WorkerContext {
     #[inline]
@@ -1008,12 +1037,14 @@ async fn scan_file(
                     || bytes.len() > INLINE_CONTENT_THRESHOLD
                     || ctx.rules.has_fancy_content();
                 if heavy {
+                    crate::activity::step("waiting for a classifier");
                     let permit = ctx
                         .classifiers
                         .clone()
                         .acquire_owned()
                         .await
                         .map_err(|e| Error::Backend(e.to_string()))?;
+                    crate::activity::step("classifying the content");
                     let ctx_owned = ctx.clone();
                     let path_owned = path_cow.into_owned();
                     let (result, bytes) = tokio::task::spawn_blocking(move || {

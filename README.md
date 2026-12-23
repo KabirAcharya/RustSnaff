@@ -205,6 +205,32 @@ async fn main() -> rustsnaff::Result<()> {
 }
 ```
 
+To see what a scan is doing while it runs, and where it is if it stops
+making progress, call `run_with_activity` with an `Activity` and read
+`Activity::snapshot()` from any task or thread. A snapshot gives the phase,
+what the coordinator is doing and for how long (`waiting for operations` is
+normal), the queue sizes and the 20 oldest operations in flight with their
+current step:
+
+```rust,no_run
+use rustsnaff::{run_with_activity, Activity, Config, CancellationToken};
+use rustsnaff::auth::AuthConfig;
+
+async fn watched(config: Config, auth: AuthConfig) -> rustsnaff::Result<()> {
+    let activity = Activity::new();
+    let watcher = activity.clone();
+    tokio::spawn(async move {
+        loop {
+            let now = watcher.snapshot();
+            eprintln!("{}: {} ({}s), {} in flight", now.phase, now.coordinator, now.coordinator_secs, now.in_flight);
+            tokio::time::sleep(std::time::Duration::from_secs(10)).await;
+        }
+    });
+    run_with_activity(config, auth, CancellationToken::new(), activity, |_| {}).await?;
+    Ok(())
+}
+```
+
 For explicit remote scans, construct a reusable backend and close it after all
 operations have completed:
 

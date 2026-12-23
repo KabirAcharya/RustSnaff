@@ -9,7 +9,7 @@ use rustsnaff::backend::CompositeBackend;
 use rustsnaff::backend::local::LocalBackend;
 use rustsnaff::backend::smb::{SmbBackend, SmbOptions};
 use rustsnaff::scanner::{ScanPlan, Scanner};
-use rustsnaff::{CancellationToken, ScanConfig, ScanEvent};
+use rustsnaff::{Activity, CancellationToken, ScanConfig, ScanEvent};
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -73,7 +73,26 @@ async fn a_scan_of_failing_hosts_finishes() {
             progress_interval_secs: 1,
             ..ScanConfig::default()
         };
-        let scanner = Scanner::new(config).unwrap().with_backend(backend);
+        let activity = Activity::new();
+        let scanner = Scanner::new(config)
+            .unwrap()
+            .with_backend(backend)
+            .with_activity(activity.clone());
+        // What a caller watching the scan sees while it runs.
+        let watcher = {
+            let activity = activity.clone();
+            tokio::spawn(async move {
+                let mut seen = Vec::new();
+                loop {
+                    let snapshot = activity.snapshot();
+                    seen.extend(snapshot.oldest.into_iter().map(|o| o.step));
+                    if snapshot.phase == "finished" {
+                        return seen;
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+        };
         let plan = ScanPlan {
             hosts: hosts.clone(),
             targets: Vec::new(),
@@ -93,5 +112,14 @@ async fn a_scan_of_failing_hosts_finishes() {
             "round {round}: the scan stalled after {issues} issues"
         );
         assert_eq!(issues, hosts.len(), "round {round}: every host fails");
+        let steps = watcher.await.unwrap();
+        assert!(
+            steps
+                .iter()
+                .any(|step| step == "connecting" || step == "waiting for the server"),
+            "round {round}: operations showed where they were: {steps:?}"
+        );
+        let last = activity.snapshot();
+        assert_eq!((last.phase.as_str(), last.in_flight), ("finished", 0));
     }
 }

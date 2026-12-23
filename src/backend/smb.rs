@@ -247,8 +247,10 @@ impl SmbBackend {
         };
         let (mut reconnected, mut fell_back) = (false, false);
         loop {
+            crate::activity::step("getting the host's client");
             let host_client = self.host(host).await?;
             let attempt = self.bounded(target, async {
+                crate::activity::step("connecting");
                 let unc = self
                     .open_share(&host_client, target)
                     .await
@@ -256,6 +258,7 @@ impl SmbBackend {
                         failure,
                         opened: false,
                     })?;
+                crate::activity::step("waiting for the server");
                 op(host_client.client.clone(), unc)
                     .await
                     .map_err(|failure| Attempt {
@@ -273,9 +276,11 @@ impl SmbBackend {
                 && self.auth.ntlm_fallback().is_some()
             {
                 fell_back = true;
+                crate::activity::step("retrying over NTLM");
                 self.ntlm_hosts().insert(host.to_lowercase());
             } else if !reconnected && failure.connection_lost(opened) {
                 reconnected = true;
+                crate::activity::step("reconnecting");
             } else {
                 return Err(failure.into_error());
             }
