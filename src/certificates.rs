@@ -24,14 +24,19 @@ pub enum InspectionError {
 }
 
 // Work includes hash output blocks and salt/password input blocks, not just
-// the advertised iteration field. Each uninterruptible KDF is small; all MACs,
-// decryptions, PEM blocks and password retries share the aggregate budget.
-const MAX_KDF_WORK_PER_CALL: u64 = 32_768;
-const MAX_KDF_WORK_PER_FILE: u64 = 262_144;
+// the advertised iteration field. They stop only a file made to waste time:
+// real ones ask for up to a few million a call (older Java keytools' 100,000
+// rounds are 200,000), and tens of millions take about a second. One call
+// cannot be interrupted, so it has its own limit. All MACs, decryptions, PEM
+// blocks and password retries share the file's, and the caller's deadline is
+// checked between them.
+const MAX_KDF_WORK_PER_CALL: u64 = 1 << 25;
+const MAX_KDF_WORK_PER_FILE: u64 = 1 << 30;
 
 struct InspectionGuard<'a> {
     cancellation: Option<&'a tokio_util::sync::CancellationToken>,
     deadline: Option<std::time::Instant>,
+    per_call: u64,
     remaining: u64,
     failure: Option<InspectionError>,
 }
@@ -55,7 +60,7 @@ impl InspectionGuard<'_> {
         if work == u64::MAX {
             return Err(InspectionError::UnsupportedKdf);
         }
-        let limit = self.remaining.min(MAX_KDF_WORK_PER_CALL);
+        let limit = self.remaining.min(self.per_call);
         if work > limit {
             return Err(InspectionError::KdfBudgetExceeded {
                 requested: work,
@@ -101,9 +106,19 @@ pub fn inspect_private_keys_with_control(
     let mut guard = InspectionGuard {
         cancellation,
         deadline,
+        per_call: MAX_KDF_WORK_PER_CALL,
         remaining: MAX_KDF_WORK_PER_FILE,
         failure: None,
     };
+    inspect(data, path, passwords, &mut guard)
+}
+
+fn inspect(
+    data: &[u8],
+    path: &str,
+    passwords: &[String],
+    guard: &mut InspectionGuard<'_>,
+) -> Result<Vec<String>, InspectionError> {
     guard.checkpoint()?;
     if data.len() > 16 * 1024 * 1024 {
         return Err(InspectionError::ContainerTooLarge);
@@ -113,7 +128,7 @@ pub fn inspect_private_keys_with_control(
     let finder = PEM_BEGIN_FINDER.get_or_init(|| memchr::memmem::Finder::new(b"-----BEGIN "));
     if data.starts_with(b"-----BEGIN") || finder.find(data).is_some() {
         let candidates = dedup_passwords(path, passwords);
-        return inspect_pem(data, &candidates, &mut guard);
+        return inspect_pem(data, &candidates, guard);
     }
     guard.checkpoint()?;
     // All DER private keys, PKCS#8 encrypted keys, and PKCS#12 archives start
@@ -126,7 +141,7 @@ pub fn inspect_private_keys_with_control(
     }
     if let Ok(key) = EncryptedPrivateKeyInfoRef::from_der(data) {
         let candidates = dedup_passwords(path, passwords);
-        return inspect_encrypted_key(&key, &candidates, &mut guard);
+        return inspect_encrypted_key(&key, &candidates, guard);
     }
     // Reject malformed data and DER certificates before interpreting any parser
     // error as a password request (an upstream false-positive source).
@@ -138,7 +153,7 @@ pub fn inspect_private_keys_with_control(
     let mut unsupported = false;
     for password in candidates {
         guard.checkpoint()?;
-        let parsed = Pkcs12Archive::from_pkcs12_with_control(data, password, &mut guard);
+        let parsed = Pkcs12Archive::from_pkcs12_with_control(data, password, guard);
         if let Some(error) = guard.failure.take() {
             return Err(error);
         }
@@ -445,18 +460,49 @@ mod tests {
         );
     }
 
+    fn limited(per_call: u64, remaining: u64) -> InspectionGuard<'static> {
+        InspectionGuard {
+            cancellation: None,
+            deadline: None,
+            per_call,
+            remaining,
+            failure: None,
+        }
+    }
+
     #[test]
-    fn oversized_mac_work_is_an_explicit_error_before_password_attempts() {
-        let mut bytes = include_bytes!("../tests/fixtures/certificates/password.pfx").to_vec();
-        assert!(bytes.ends_with(&[2, 2, 8, 0]));
+    fn a_java_keystores_hundred_thousand_rounds_are_worked_through() {
+        let bytes = include_bytes!("../tests/fixtures/certificates/many-rounds.pfx");
+        let reasons = inspect_private_keys(bytes, "keystore.p12", &["password".into()]);
+        assert!(reasons.iter().any(|r| r == "HasPrivateKey"), "{reasons:?}");
+        assert!(reasons.iter().any(|r| r == "PasswordCracked: password"));
+    }
+
+    #[test]
+    fn one_derivation_past_its_limit_is_refused_before_hashing() {
+        let mut bytes = include_bytes!("../tests/fixtures/certificates/many-rounds.pfx").to_vec();
+        // The MAC's rounds, the last field: from 100,000 to 8,388,607. The MAC
+        // is then wrong, but the work must be refused before finding out.
+        assert!(bytes.ends_with(&[2, 3, 0x01, 0x86, 0xa0]));
         let end = bytes.len();
-        // Preserve DER lengths while changing the MAC iteration count. The
-        // existing MAC is invalid, but the KDF must be refused before hashing.
-        bytes[end - 2..].copy_from_slice(&[0x7f, 0xff]);
-        assert!(matches!(
-            inspect_private_keys_with_control(&bytes, "bundle.pfx", &[], None, None),
-            Err(InspectionError::KdfBudgetExceeded { .. })
-        ));
+        bytes[end - 3..].copy_from_slice(&[0x7f, 0xff, 0xff]);
+        assert_eq!(
+            inspect(
+                &bytes,
+                "bundle.pfx",
+                &[],
+                &mut limited(1 << 20, MAX_KDF_WORK_PER_FILE)
+            ),
+            Err(InspectionError::KdfBudgetExceeded {
+                requested: 2 * 0x7f_ffff,
+                limit: 1 << 20
+            })
+        );
+    }
+
+    #[test]
+    fn a_file_that_is_not_inspected_says_so() {
+        let bytes = vec![0x30; 16 * 1024 * 1024 + 1];
         assert!(
             inspect_private_keys(&bytes, "bundle.pfx", &[])[0].starts_with("InspectionSkipped:")
         );
@@ -467,7 +513,12 @@ mod tests {
         let bytes = include_bytes!("../tests/fixtures/certificates/password.pfx");
         let passwords = (0..62).map(|i| format!("wrong-{i}")).collect::<Vec<_>>();
         assert!(matches!(
-            inspect_private_keys_with_control(bytes, "bundle.pfx", &passwords, None, None),
+            inspect(
+                bytes,
+                "bundle.pfx",
+                &passwords,
+                &mut limited(MAX_KDF_WORK_PER_CALL, 100_000)
+            ),
             Err(InspectionError::KdfBudgetExceeded { .. })
         ));
     }

@@ -9,6 +9,8 @@ not a build or runtime requirement.
 - `public.pem`, `public.der`: corresponding self-signed certificate with CA,
   client-authentication, and `fixture.invalid` SAN extensions.
 - `password.pfx`: modern PKCS#12, password `password`.
+- `many-rounds.pfx`: `password.pfx` with its integrity check (MAC) recomputed at
+  100,000 rounds, as older Java keytools write it.
 - `legacy.pfx`: legacy RC2/3DES PKCS#12, password `password`.
 - `blank.pfx`: PKCS#12 with an empty password.
 - `public-only.pfx`: certificate-only PKCS#12 with an empty password.
