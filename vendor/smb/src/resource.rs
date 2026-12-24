@@ -482,14 +482,30 @@ impl ResourceHandle {
     #[maybe_async]
     async fn query_common(
         &self,
-        mut req: QueryInfoRequest,
+        req: QueryInfoRequest,
         output_buffer_length: Option<usize>,
         data_type: &'static str,
     ) -> crate::Result<QueryInfoData> {
+        let info_type = req.info_type;
+        let response = self
+            .query_response(req, output_buffer_length, data_type)
+            .await?;
+        Ok(response.parse(info_type)?)
+    }
+
+    /// (Internal)
+    ///
+    /// Sends a Query Information Request and returns the undecoded response.
+    #[maybe_async]
+    async fn query_response(
+        &self,
+        mut req: QueryInfoRequest,
+        output_buffer_length: Option<usize>,
+        data_type: &'static str,
+    ) -> crate::Result<QueryInfoResponse> {
         let buffer_length = self.calc_transact_size(output_buffer_length);
         req.output_buffer_length = buffer_length;
 
-        let info_type = req.info_type;
         let result = self
             .send_recvo(
                 req.into(),
@@ -506,9 +522,7 @@ impl ResourceHandle {
             Ok(response) => {
                 let status = response.message.header.status.try_into().unwrap();
                 match status {
-                    Status::Success => {
-                        Ok(response.message.content.to_queryinfo()?.parse(info_type)?)
-                    }
+                    Status::Success => Ok(response.message.content.to_queryinfo()?),
                     Status::BufferOverflow | Status::InfoLengthMismatch => {
                         let required_size = response
                             .message
@@ -717,6 +731,36 @@ impl ResourceHandle {
             )
             .await?
             .as_security()?)
+    }
+
+    /// Queries the file for its security descriptor, without decoding it.
+    /// # Arguments
+    /// * `additional_info` - The information to request on the security descriptor.
+    /// * `output_buffer_length` - The maximum output buffer to use.
+    /// # Returns
+    /// The self-relative security descriptor's bytes.
+    pub async fn query_security_bytes(
+        &self,
+        additional_info: AdditionalInfo,
+        output_buffer_length: usize,
+    ) -> crate::Result<Vec<u8>> {
+        let response = self
+            .query_response(
+                QueryInfoRequest {
+                    info_type: InfoType::Security,
+                    info_class: Default::default(),
+                    output_buffer_length: 0,
+                    additional_info,
+                    flags: QueryInfoFlags::new(),
+                    file_id: self.file_id()?,
+                    data: GetInfoRequestData::None(()),
+                },
+                Some(output_buffer_length),
+                "SecurityDescriptor",
+            )
+            .await?;
+        // smb-msg keeps the bytes of a file information reply as they are.
+        Ok(response.parse(InfoType::File)?.as_file()?.data().to_vec())
     }
 
     /// Sends an FSCTL message for the current resource (file).

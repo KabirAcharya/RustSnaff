@@ -553,11 +553,13 @@ async fn public_run_configures_native_smb_and_finishes_once() {
         path_targets: vec![format!("smb://{}/fixture", fixture.host)],
         smb_port: fixture.smb_port,
         collect_findings: true,
+        collect_security: true,
         max_threads: 2,
         ..Default::default()
     };
     let mut finished = 0;
     let mut callback_errors = Vec::new();
+    let mut shares = Vec::new();
     let report = tokio::time::timeout(
         Duration::from_secs(30),
         rustsnaff::run(
@@ -567,6 +569,7 @@ async fn public_run_configures_native_smb_and_finishes_once() {
             |event| match event {
                 rustsnaff::ScanEvent::Finished(_) => finished += 1,
                 rustsnaff::ScanEvent::Error(issue) => callback_errors.push(issue),
+                rustsnaff::ScanEvent::ShareRecord(share) => shares.push(share),
                 _ => {}
             },
         ),
@@ -599,6 +602,20 @@ async fn public_run_configures_native_smb_and_finishes_once() {
             .iter()
             .any(|finding| finding.path.file_name() == "secrets.config")
     );
+    // Samba made up every owner and access list, so only their presence and
+    // form are known.
+    assert_eq!(shares.len(), 1, "{shares:?}");
+    assert_eq!(shares[0].share, "fixture");
+    let reads = report.findings.iter().map(|f| f.security.as_ref());
+    for read in reads.chain([Some(&shares[0].security)]) {
+        let security = read
+            .and_then(rustsnaff::SecurityRead::security)
+            .unwrap_or_else(|| panic!("permissions missing: {read:?}"));
+        let owner = security.owner.as_deref().expect("owner");
+        assert!(owner.starts_with("S-1-"), "{owner}");
+        assert!(!security.null_dacl && !security.aces.is_empty());
+        assert!(security.aces.iter().all(|ace| ace.sid.starts_with("S-1-")));
+    }
 }
 
 #[tokio::test]

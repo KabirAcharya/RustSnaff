@@ -26,6 +26,7 @@ pub mod rules;
 mod runner;
 pub mod scanner;
 pub mod sccm;
+pub mod security;
 
 pub use activity::{Activity, ActivitySnapshot};
 pub use backend::{Backend, Entry, EntryKind, Share, Target};
@@ -34,6 +35,7 @@ pub use error::{Error, Result};
 pub use runner::{run, run_with_activity};
 pub use scanner::{
     DirectoryFinding, Finding, ScanEvent, ScanIssue, ScanReport, ScanStatistics, Scanner,
-    ShareFinding,
+    ShareFinding, ShareRecord,
 };
+pub use security::{Ace, AceKind, Security, SecurityRead};
 pub use tokio_util::sync::CancellationToken;

@@ -5,6 +5,7 @@ use crate::{
     error::{Error, Result},
     rules::Triage,
     scanner::ScanEvent,
+    security::SecurityRead,
 };
 use chrono::{Datelike, Timelike};
 use std::{
@@ -191,6 +192,19 @@ fn encode_text_event_into(event: &ScanEvent, tsv: bool, separator: char, out: &m
             f.push_display(&s.path);
             f.push_trusted(if s.listable { "listable" } else { "denied" });
             f.push_str(&s.remark);
+        }
+        ScanEvent::ShareRecord(s) => {
+            f.push_trusted("ShareRecord");
+            f.push_display(&format_args!(r"\\{}\{}", s.host, s.share));
+            f.push_trusted(if s.listable { "listable" } else { "denied" });
+            f.push_str(s.remark.as_deref().unwrap_or_default());
+            match &s.security {
+                SecurityRead::Read(security) => {
+                    f.push_str(security.owner.as_deref().unwrap_or_default());
+                    f.push_kv_u64("aces", security.aces.len() as u64);
+                }
+                SecurityRead::Missing { reason } => f.push_str(reason),
+            }
         }
         ScanEvent::Directory(d) => {
             f.push_trusted("Directory");
@@ -450,7 +464,38 @@ impl EventWriter {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::scanner::ScanIssue;
+    use crate::{
+        scanner::{ScanIssue, ShareRecord},
+        security::Security,
+    };
+
+    #[test]
+    fn share_records_are_one_line_of_text() {
+        let record = |security| {
+            ScanEvent::ShareRecord(ShareRecord {
+                host: "files.example.test".into(),
+                share: "public".into(),
+                remark: Some("a\tb".into()),
+                listable: true,
+                security,
+            })
+        };
+        let text = |event| encode_event(&event, LogType::Plain, true, '\t').unwrap();
+        let start = "ShareRecord\t\\\\\\\\files.example.test\\\\public\tlistable\ta\\tb\t";
+        let security = Security {
+            owner: Some("S-1-5-18".into()),
+            ..Security::default()
+        };
+        assert_eq!(
+            text(record(SecurityRead::Read(security))),
+            format!("{start}S-1-5-18\taces=0")
+        );
+        let reason = "denied".into();
+        assert_eq!(
+            text(record(SecurityRead::Missing { reason })),
+            format!("{start}denied")
+        );
+    }
 
     #[test]
     fn json_events_are_single_parseable_lines() {

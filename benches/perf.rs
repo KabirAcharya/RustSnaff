@@ -296,6 +296,7 @@ fn main() {
             context: "setting=1\npassword = \"SuperSecret123\"\nother=2".into(),
         },
         copied_to: None,
+        security: None,
     });
     bench("output_encode_10k_plain", 5, || {
         let mut bytes = 0usize;

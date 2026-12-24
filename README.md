@@ -177,6 +177,15 @@ to false avoids retaining all findings/shares/errors in the final report while
 preserving statistics and callback events. Keep callbacks short; a slow callback
 pauses the scan coordinator.
 
+Set `collect_security` (`CollectSecurity = true` in a configuration file, off by
+default) to learn who owns and who may access what the scan reports. Each file
+and directory finding then has a `security` field, and every share visited is
+streamed as a `ScanEvent::ShareRecord` with the permissions of its root
+directory. Accounts are SIDs. Each is one more read over the same connection,
+of the owner and access list only; one that fails or takes over 5 seconds
+leaves its reason in the field and never costs the finding. Local paths are not
+supported and say so there.
+
 ```rust,no_run
 use rustsnaff::{run, Config, CancellationToken, ScanEvent};
 use rustsnaff::auth::{AuthConfig, AuthMode};

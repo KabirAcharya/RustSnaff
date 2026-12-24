@@ -6,13 +6,14 @@ use super::{Backend, DirectoryIssue, DirectoryListing, Entry, EntryKind, Share, 
 use crate::{
     auth::{AuthConfig, AuthMode},
     error::{Error, Result},
+    security::Security,
 };
 use async_trait::async_trait;
 use futures::StreamExt;
 use smb::{
-    Client, ClientConfig, ConnectionConfig, CreateOptions, Directory, FileAccessMask,
-    FileCreateArgs, FileDirectoryInformation, GetLen, ReadAt, Resource, ResourceHandle, Status,
-    UncPath, transport::TransportError,
+    AdditionalInfo, Client, ClientConfig, ConnectionConfig, CreateOptions, Directory,
+    FileAccessMask, FileCreateArgs, FileDirectoryInformation, GetLen, ReadAt, Resource,
+    ResourceHandle, Status, UncPath, transport::TransportError,
 };
 use std::{
     collections::{HashMap, HashSet},
@@ -39,6 +40,10 @@ impl Default for SmbOptions {
         }
     }
 }
+
+/// Room for a security descriptor. An access list is at most 64 KiB, and a
+/// larger reply would need more than one SMB credit.
+const MAX_DESCRIPTOR_BYTES: usize = 64 * 1024;
 
 struct HostClient {
     client: Arc<Client>,
@@ -719,6 +724,25 @@ impl Backend for SmbBackend {
             let resource = client.create_file(&path, &args).await?;
             handle(&resource).close().await?;
             Ok::<_, Failure>(true)
+        })
+        .await
+    }
+
+    async fn security(&self, target: &Target) -> Result<Security> {
+        self.on_host(target, |client, path| async move {
+            let args =
+                FileCreateArgs::make_open_existing(FileAccessMask::new().with_read_control(true))
+                    .with_options(CreateOptions::new().with_open_reparse_point(true));
+            let resource = client.create_file(&path, &args).await?;
+            let wanted = AdditionalInfo::new()
+                .with_owner_security_information(true)
+                .with_dacl_security_information(true);
+            let bytes = handle(&resource)
+                .query_security_bytes(wanted, MAX_DESCRIPTOR_BYTES)
+                .await;
+            // What was read stays valid if closing the file fails.
+            let _ = handle(&resource).close().await;
+            Ok::<_, Failure>(Security::from_bytes(&bytes?)?)
         })
         .await
     }

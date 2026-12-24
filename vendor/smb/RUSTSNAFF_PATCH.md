@@ -49,6 +49,9 @@ interface, and real Samba interoperability exposed additional problems:
   concurrent caller, or one following a caller that timed out, got a half-made
   connection and panicked in `Connection::authenticate`, which now returns an
   error for one.
+* `query_security_bytes()` returns a security descriptor's bytes undecoded.
+  smb-dtyp rejects a whole descriptor for a NULL DACL or an entry of a type it
+  does not know; RustSnaff decodes descriptors itself (`src/security.rs`).
 * Expose `file_attributes()`, `max_read_size()`, and `max_transact_size()` on
   `ResourceHandle` so callers avoid an extra `QUERY_INFO` round-trip after
   `CREATE` and size SMB2 `READ` / `QUERY_DIRECTORY` buffers up to negotiated

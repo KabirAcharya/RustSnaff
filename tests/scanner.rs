@@ -15,7 +15,7 @@ use std::{
 use async_trait::async_trait;
 use rustsnaff::{
     Backend, CancellationToken, Entry, EntryKind, Error, Result, ScanConfig, ScanEvent, ScanReport,
-    Scanner, Share, Target,
+    Scanner, Security, SecurityRead, Share, ShareRecord, Target,
     backend::{DirectoryIssue, DirectoryListing},
     rules::RuleSet,
     scanner::ScanPlan,
@@ -47,6 +47,16 @@ struct MemoryBackend {
     calls: Mutex<Vec<(String, bool)>>,
     /// Share enumerations and directory listings, in order.
     log: Mutex<Vec<String>>,
+    /// What reading a target's permissions does; denied when absent.
+    permissions: HashMap<Target, Permissions>,
+    permission_reads: Mutex<Vec<Target>>,
+}
+
+#[derive(Clone)]
+enum Permissions {
+    Of(&'static str),
+    Hang,
+    Panic,
 }
 
 impl MemoryBackend {
@@ -169,6 +179,16 @@ impl Backend for MemoryBackend {
         Ok(!self.node(target)?.denied)
     }
 
+    async fn security(&self, target: &Target) -> Result<Security> {
+        self.permission_reads.lock().unwrap().push(target.clone());
+        match self.permissions.get(target) {
+            Some(Permissions::Of(owner)) => Ok(owned_by(owner)),
+            Some(Permissions::Hang) => pending().await,
+            Some(Permissions::Panic) => panic!("fixture panic"),
+            None => Err(permission_denied()),
+        }
+    }
+
     async fn shares(&self, host: &str) -> Result<Vec<Share>> {
         self.log.lock().unwrap().push(format!("shares {host}"));
         self.calls
@@ -185,6 +205,13 @@ impl Backend for MemoryBackend {
 
 fn permission_denied() -> Error {
     std::io::Error::new(std::io::ErrorKind::PermissionDenied, "fixture denied").into()
+}
+
+fn owned_by(owner: &str) -> Security {
+    Security {
+        owner: Some(owner.into()),
+        ..Security::default()
+    }
 }
 
 fn tiny_queues() -> ScanConfig {
@@ -1016,4 +1043,272 @@ async fn a_hosts_shares_are_listed_before_the_next_host_is_enumerated() {
             "{log:?}"
         );
     }
+}
+
+/// Two servers with the same SYSVOL, a share with a matching directory and
+/// file, and a share that cannot be listed.
+fn shares_with_permissions() -> (MemoryBackend, ScanPlan) {
+    let mut backend = MemoryBackend::default();
+    let hosts = ["one.example.test", "two.example.test"];
+    for host in hosts {
+        let root = Target::smb(host, "SYSVOL", "").unwrap();
+        backend.directory(root.clone(), Vec::new());
+        backend
+            .permissions
+            .insert(root, Permissions::Of("S-1-5-18"));
+    }
+    let root = Target::smb(hosts[0], "files", "").unwrap();
+    let directory = root.join("secrets").unwrap();
+    let file = directory.join("match.txt").unwrap();
+    backend.directory(root.clone(), vec![directory.clone()]);
+    backend.directory(directory.clone(), vec![file.clone()]);
+    backend.file(file.clone(), b"fixture".to_vec());
+    for (target, owner) in [(root, "S-1-5-1"), (directory, "S-1-5-2"), (file, "S-1-5-3")] {
+        backend.permissions.insert(target, Permissions::Of(owner));
+    }
+    let closed = Target::smb(hosts[0], "closed", "").unwrap();
+    backend.directory(closed.clone(), Vec::new());
+    backend.nodes.get_mut(&closed).unwrap().denied = true;
+    let share = |host: &str, name: &str| Share {
+        host: host.into(),
+        name: name.into(),
+        remark: format!("{name} remark"),
+        kind: 0,
+    };
+    backend.shares.insert(
+        hosts[0].into(),
+        ["SYSVOL", "files", "closed"]
+            .map(|name| share(hosts[0], name))
+            .into(),
+    );
+    backend
+        .shares
+        .insert(hosts[1].into(), vec![share(hosts[1], "SYSVOL")]);
+    let plan = ScanPlan {
+        hosts: hosts.map(String::from).into(),
+        ..ScanPlan::default()
+    };
+    (backend, plan)
+}
+
+fn secret_rules() -> RuleSet {
+    RuleSet::from_toml(
+        "[[ClassifierRules]]\nRuleName = 'Directory'\nEnumerationScope = 'DirectoryEnumeration'\nMatchLocation = 'FilePath'\nWordListType = 'Regex'\nWordList = ['secrets$']\nTriage = 'Red'\n\
+         [[ClassifierRules]]\nRuleName = 'First'\nMatchLocation = 'FileName'\nWordListType = 'Regex'\nWordList = ['\\.txt$']\nTriage = 'Red'\n\
+         [[ClassifierRules]]\nRuleName = 'Second'\nMatchLocation = 'FileName'\nWordListType = 'Regex'\nWordList = ['^match']\nTriage = 'Green'\n",
+    )
+    .unwrap()
+}
+
+async fn events_of(
+    backend: Arc<MemoryBackend>,
+    config: ScanConfig,
+    plan: ScanPlan,
+) -> Vec<ScanEvent> {
+    let scanner = scanner(config)
+        .with_rules(secret_rules())
+        .with_backend(backend);
+    let mut events = Vec::new();
+    timeout(
+        DEADLINE,
+        scanner.scan_plan(plan, CancellationToken::new(), |event| events.push(event)),
+    )
+    .await
+    .expect("scan exceeded 10 seconds")
+    .expect("scan failed");
+    events
+}
+
+fn collecting_security() -> ScanConfig {
+    ScanConfig {
+        collect_security: true,
+        ..tiny_queues()
+    }
+}
+
+#[tokio::test]
+async fn shares_and_findings_carry_their_owner() {
+    let (backend, plan) = shares_with_permissions();
+    let backend = Arc::new(backend);
+    let events = events_of(backend.clone(), collecting_security(), plan).await;
+    let owned = |owner| SecurityRead::Read(owned_by(owner));
+
+    let mut shares: Vec<_> = events
+        .iter()
+        .filter_map(|event| match event {
+            ScanEvent::ShareRecord(share) => Some(share),
+            _ => None,
+        })
+        .collect();
+    shares.sort_by_key(|share| (&share.host, &share.share));
+    let seen: Vec<_> = shares
+        .iter()
+        .map(|s| {
+            (
+                &s.host[..3],
+                s.share.as_str(),
+                s.listable,
+                s.security.clone(),
+            )
+        })
+        .collect();
+    let denied = SecurityRead::Missing {
+        reason: "fixture denied".into(),
+    };
+    assert_eq!(
+        seen,
+        [
+            ("one", "SYSVOL", true, owned("S-1-5-18")),
+            ("one", "closed", false, denied),
+            ("one", "files", true, owned("S-1-5-1")),
+            // The second SYSVOL is a replica: recorded, not scanned again.
+            ("two", "SYSVOL", true, owned("S-1-5-18")),
+        ]
+    );
+    assert_eq!(shares[2].remark.as_deref(), Some("files remark"));
+
+    let found: Vec<_> = events
+        .iter()
+        .filter_map(|event| match event {
+            ScanEvent::Directory(d) => Some((d.rule.rule_name.as_str(), d.security.clone())),
+            ScanEvent::Finding(f) => Some((f.rule.rule_name.as_str(), f.security.clone())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        found,
+        [
+            ("Directory", Some(owned("S-1-5-2"))),
+            ("First", Some(owned("S-1-5-3"))),
+            ("Second", Some(owned("S-1-5-3"))),
+        ]
+    );
+    // One read each: three listable shares, the directory, and the file with
+    // its two findings.
+    assert_eq!(backend.permission_reads.lock().unwrap().len(), 5);
+}
+
+#[tokio::test]
+async fn a_share_given_as_a_path_is_recorded_too() {
+    let (backend, _) = shares_with_permissions();
+    let targets = ["", "secrets"]
+        .map(|path| Target::smb("one.example.test", "files", path).unwrap())
+        .into();
+    let plan = ScanPlan {
+        targets,
+        ..ScanPlan::default()
+    };
+    let events = events_of(Arc::new(backend), collecting_security(), plan).await;
+    let shares: Vec<_> = events
+        .iter()
+        .filter_map(|event| match event {
+            ScanEvent::ShareRecord(share) => Some(share),
+            _ => None,
+        })
+        .collect();
+    let [
+        ShareRecord {
+            share,
+            remark: None,
+            listable: true,
+            security,
+            ..
+        },
+    ] = shares[..]
+    else {
+        panic!("{shares:?}");
+    };
+    assert_eq!(share, "files");
+    assert_eq!(security, &SecurityRead::Read(owned_by("S-1-5-1")));
+}
+
+#[tokio::test]
+async fn failed_permission_reads_lose_no_finding_and_are_no_issue() {
+    let mut backend = MemoryBackend::default();
+    let root = remote("");
+    let cases = [
+        ("denied.txt", None, "fixture denied"),
+        (
+            "hangs.txt",
+            Some(Permissions::Hang),
+            "reading permissions timed out",
+        ),
+        (
+            "panics.txt",
+            Some(Permissions::Panic),
+            "reading permissions panicked: fixture panic",
+        ),
+    ];
+    let mut children = Vec::new();
+    for (name, permissions, _) in &cases {
+        let file = root.join(name).unwrap();
+        backend.file(file.clone(), b"fixture".to_vec());
+        if let Some(permissions) = permissions {
+            backend
+                .permissions
+                .insert(file.clone(), permissions.clone());
+        }
+        children.push(file);
+    }
+    backend.directory(root.clone(), children);
+    let config = ScanConfig {
+        // The read that hangs may take half of the operation's time.
+        operation_timeout_secs: 2,
+        ..collecting_security()
+    };
+    let scanner = scanner(config).with_backend(Arc::new(backend));
+    let report = scan_ok(&scanner, vec![root]).await;
+    let found: Vec<_> = report
+        .findings
+        .iter()
+        .map(|f| (f.path.file_name(), f.security.clone()))
+        .collect();
+    let expected = cases.map(|(name, _, reason)| {
+        let reason = reason.into();
+        (name.to_string(), Some(SecurityRead::Missing { reason }))
+    });
+    assert_eq!(found, expected);
+}
+
+#[tokio::test]
+async fn permissions_are_not_read_unless_asked_for() {
+    let (backend, plan) = shares_with_permissions();
+    let backend = Arc::new(backend);
+    let events = events_of(backend.clone(), tiny_queues(), plan).await;
+    assert!(backend.permission_reads.lock().unwrap().is_empty());
+    let wire = serde_json::to_string(&events).unwrap();
+    assert!(wire.contains(r#""event":"finding""#) && wire.contains(r#""event":"directory""#));
+    assert!(
+        !wire.contains("security") && !wire.contains("share_record"),
+        "{wire}"
+    );
+}
+
+#[tokio::test]
+async fn a_share_whose_listing_hangs_is_recorded() {
+    let (mut backend, _) = shares_with_permissions();
+    let host = "one.example.test";
+    let slow = Target::smb(host, "files", "").unwrap();
+    backend.nodes.get_mut(&slow).unwrap().blocked = true;
+    let plan = ScanPlan {
+        hosts: vec![host.into()],
+        ..ScanPlan::default()
+    };
+    let config = ScanConfig {
+        operation_timeout_secs: 1,
+        ..collecting_security()
+    };
+    let events = events_of(Arc::new(backend), config, plan).await;
+    let record = events
+        .iter()
+        .find_map(|event| match event {
+            ScanEvent::ShareRecord(share) if share.share == "files" => Some(share),
+            _ => None,
+        })
+        .expect("a record of the share");
+    assert!(!record.listable);
+    assert!(
+        matches!(&record.security, SecurityRead::Missing { reason } if reason.contains("timed out")),
+        "{record:?}"
+    );
 }

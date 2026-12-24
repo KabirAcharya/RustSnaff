@@ -1,6 +1,9 @@
 //! Filesystem interface. Implement [`Backend`] to scan another storage system.
 
-use crate::error::{Error, Result};
+use crate::{
+    error::{Error, Result},
+    security::Security,
+};
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use std::{fmt, path::PathBuf, str::FromStr, time::SystemTime};
@@ -565,6 +568,11 @@ pub trait Backend: Send + Sync {
     }
     async fn read_file(&self, target: &Target, max_bytes: u64) -> Result<Vec<u8>>;
     async fn can_read(&self, target: &Target) -> Result<bool>;
+    /// The target's owner and access list. Never its audit entries, which need
+    /// a privilege.
+    async fn security(&self, _target: &Target) -> Result<Security> {
+        Err(Error::Backend("permissions are not supported here".into()))
+    }
     async fn shares(&self, host: &str) -> Result<Vec<Share>> {
         Err(Error::Backend(format!(
             "share enumeration unsupported for {host}"
@@ -612,6 +620,12 @@ impl Backend for CompositeBackend {
         match t {
             Target::Local(_) => self.local.can_read(t).await,
             _ => self.remote.can_read(t).await,
+        }
+    }
+    async fn security(&self, t: &Target) -> Result<Security> {
+        match t {
+            Target::Local(_) => self.local.security(t).await,
+            _ => self.remote.security(t).await,
         }
     }
     async fn shares(&self, h: &str) -> Result<Vec<Share>> {

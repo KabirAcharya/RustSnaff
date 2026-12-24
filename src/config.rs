@@ -47,6 +47,10 @@ pub struct ScanConfig {
     pub scan_found_shares: bool,
     #[serde(alias = "log_denied_shares")]
     pub log_denied_shares: bool,
+    /// Read the owner and access list of every share visited and of every file
+    /// and directory found, and report each share as a `ScanEvent::ShareRecord`.
+    #[serde(alias = "collect_security")]
+    pub collect_security: bool,
     #[serde(alias = "operation_timeout_secs")]
     pub operation_timeout_secs: u64,
     #[serde(alias = "collect_findings")]
@@ -82,6 +86,7 @@ impl Default for ScanConfig {
             scan_netlogon: true,
             scan_found_shares: true,
             log_denied_shares: false,
+            collect_security: false,
             operation_timeout_secs: 30,
             collect_findings: true,
             max_depth: 0,
@@ -225,6 +230,10 @@ pub struct Config {
     pub target_dc: Option<String>,
     #[serde(alias = "log_denied_shares")]
     pub log_denied_shares: bool,
+    /// Read the owner and access list of every share visited and of every file
+    /// and directory found, and report each share as a `ScanEvent::ShareRecord`.
+    #[serde(alias = "collect_security")]
+    pub collect_security: bool,
     #[serde(alias = "domain_user_rules")]
     pub domain_user_rules: bool,
     #[serde(alias = "domain_user_min_len")]
@@ -324,6 +333,7 @@ impl Default for Config {
             target_domain: None,
             target_dc: None,
             log_denied_shares: false,
+            collect_security: false,
             domain_user_rules: false,
             domain_user_min_len: 6,
             domain_user_name_formats: vec!["sAMAccountName".into()],
@@ -431,6 +441,7 @@ impl Config {
             scan_netlogon: self.scan_netlogon,
             scan_found_shares: self.scan_found_shares,
             log_denied_shares: self.log_denied_shares,
+            collect_security: self.collect_security,
             operation_timeout_secs: self.operation_timeout_secs,
             collect_findings: self.collect_findings,
             max_depth: self.max_depth,
@@ -564,6 +575,15 @@ mod tests {
         assert_eq!(snake.max_threads, 2);
         assert_eq!(snake.max_size_to_grep, 500);
         assert_eq!(snake.separator, '|' as u32);
+    }
+
+    #[test]
+    fn collecting_security_is_off_unless_configured() {
+        assert!(!Config::default().scan_config().collect_security);
+        for text in ["CollectSecurity=true", "collect_security=true"] {
+            let config = Config::from_toml(text).unwrap();
+            assert!(config.scan_config().collect_security);
+        }
     }
 
     #[test]

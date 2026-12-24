@@ -12,6 +12,7 @@ use crate::{
     queue::PendingQueue,
     rules::{EvalConfig, FileContext, RuleError, RuleMatch, RuleSet, Triage},
     sccm,
+    security::SecurityRead,
 };
 use futures::{FutureExt, StreamExt, stream::FuturesUnordered};
 use serde::{Deserialize, Serialize};
@@ -32,6 +33,9 @@ use tokio_util::sync::CancellationToken;
 /// backtracking regexes are classified inline without a `spawn_blocking` hop.
 const INLINE_CONTENT_THRESHOLD: usize = 32 * 1024;
 
+/// The longest a finding waits for its owner and access list.
+const SECURITY_READ_LIMIT: Duration = Duration::from_secs(5);
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Finding {
     pub path: Target,
@@ -42,6 +46,10 @@ pub struct Finding {
     pub readable: bool,
     pub rule: RuleMatch,
     pub copied_to: Option<PathBuf>,
+    /// The file's owner and access list; `None` unless
+    /// [`ScanConfig::collect_security`] is on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub security: Option<SecurityRead>,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ShareFinding {
@@ -54,6 +62,24 @@ pub struct ShareFinding {
 pub struct DirectoryFinding {
     pub path: Target,
     pub rule: RuleMatch,
+    /// As [`Finding::security`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub security: Option<SecurityRead>,
+}
+/// A share the scan visited, whether or not it is a finding. Streamed only,
+/// never kept in the [`ScanReport`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ShareRecord {
+    pub host: String,
+    pub share: String,
+    /// `None` when the scan was given the share's path, so did not read it
+    /// from the host's share list.
+    pub remark: Option<String>,
+    /// False when listing the share's root failed.
+    pub listable: bool,
+    /// The owner and access list of the share's root directory. The share's
+    /// own permissions, which can only narrow them, are not read.
+    pub security: SecurityRead,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ScanIssue {
@@ -90,6 +116,8 @@ impl ScanStatistics {
 pub enum ScanEvent {
     Finding(Finding),
     Share(ShareFinding),
+    /// Only with [`ScanConfig::collect_security`].
+    ShareRecord(ShareRecord),
     Directory(DirectoryFinding),
     Error(ScanIssue),
     Progress(ScanStatistics),
@@ -342,22 +370,36 @@ impl Scanner {
                     self.activity.coordinator("taking an operation's result");
                     active[work.stage()] -= 1;
                     match result {
-                        Err(error) => emit(
-                            &mut report,
-                            &mut callback,
-                            ScanEvent::Error(ScanIssue {
-                                path: work.target().cloned(),
-                                operation: work.label(),
-                                message: error.to_string(),
-                            }),
-                            self.config.collect_findings,
-                        ),
+                        Err(error) => {
+                            if self.config.collect_security
+                                && let Work::OpenShare { share, .. } = &work
+                            {
+                                callback(unlisted(share, &error));
+                            }
+                            emit(
+                                &mut report,
+                                &mut callback,
+                                ScanEvent::Error(ScanIssue {
+                                    path: work.target().cloned(),
+                                    operation: work.label(),
+                                    message: error.to_string(),
+                                }),
+                                self.config.collect_findings,
+                            )
+                        }
                         Ok(mut output) => {
                             report.statistics.add(&output.statistics);
                             if let Some(replica) = output.replica.take()
                                 && !replicas.insert(replica)
                             {
                                 report.statistics.skipped += 1;
+                                // The replica is not scanned again, but the
+                                // share was visited all the same.
+                                for event in output.events {
+                                    if matches!(event, ScanEvent::ShareRecord(_)) {
+                                        callback(event);
+                                    }
+                                }
                                 host_work.finish(&work, &context).await;
                                 continue;
                             }
@@ -486,6 +528,19 @@ async fn run_work(
         Err(_) => Err(Error::Timeout(work.label())),
     };
     (work, result)
+}
+
+/// The record of a share whose root could not be listed.
+fn unlisted(share: &Share, error: &Error) -> ScanEvent {
+    ScanEvent::ShareRecord(ShareRecord {
+        host: share.host.clone(),
+        share: share.name.clone(),
+        remark: Some(share.remark.clone()),
+        listable: false,
+        security: SecurityRead::Missing {
+            reason: error.to_string(),
+        },
+    })
 }
 
 fn panic_message(panic: &(dyn Any + Send)) -> &str {
@@ -828,6 +883,28 @@ impl WorkerContext {
     fn operation_deadline(&self) -> Option<Instant> {
         Instant::now().checked_add(Duration::from_secs(self.config.operation_timeout_secs))
     }
+
+    /// The owner and access list of `target`, if the scan collects them. A read
+    /// that fails, hangs or panics ends in the reason, and soon enough for the
+    /// operation to report its findings before its `deadline`.
+    async fn security(&self, target: &Target, deadline: Option<Instant>) -> Option<SecurityRead> {
+        if !self.config.collect_security {
+            return None;
+        }
+        crate::activity::step("reading permissions");
+        let limit = deadline.map_or(SECURITY_READ_LIMIT, |deadline| {
+            let left = deadline.saturating_duration_since(Instant::now());
+            SECURITY_READ_LIMIT.min(left / 2)
+        });
+        let read = AssertUnwindSafe(self.backend.security(target)).catch_unwind();
+        let reason = match tokio::time::timeout(limit, read).await {
+            Ok(Ok(Ok(security))) => return Some(SecurityRead::Read(security)),
+            Ok(Ok(Err(error))) => error.to_string(),
+            Ok(Err(panic)) => format!("reading permissions panicked: {}", panic_message(&*panic)),
+            Err(_) => "reading permissions timed out".into(),
+        };
+        Some(SecurityRead::Missing { reason })
+    }
 }
 fn add_entry(
     out: &mut WorkOutput,
@@ -879,7 +956,8 @@ async fn execute(ctx: &Arc<WorkerContext>, work: &Work) -> Result<WorkOutput> {
                 .iter()
                 .find(|name| share.name.eq_ignore_ascii_case(name))
                 .map(|s| s.to_string());
-            let eval_cfg = ctx.eval_config(ctx.operation_deadline());
+            let deadline = ctx.operation_deadline();
+            let eval_cfg = ctx.eval_config(deadline);
             let target_str = target.as_display_cow();
             let evaluation = ctx
                 .rules
@@ -911,6 +989,15 @@ async fn execute(ctx: &Arc<WorkerContext>, work: &Work) -> Result<WorkOutput> {
                         listable: true,
                         triage,
                     }));
+                    if let Some(security) = ctx.security(&target, deadline).await {
+                        out.events.push(ScanEvent::ShareRecord(ShareRecord {
+                            host: share.host.clone(),
+                            share: share.name.clone(),
+                            remark: Some(share.remark.clone()),
+                            listable: true,
+                            security,
+                        }));
+                    }
                     if ctx.config.scan_found_shares {
                         if sccm::is_content_library(&target) {
                             out.children.push(Work::Inspect {
@@ -936,6 +1023,9 @@ async fn execute(ctx: &Arc<WorkerContext>, work: &Work) -> Result<WorkOutput> {
                             listable: false,
                             triage: Triage::Gray,
                         }));
+                    }
+                    if ctx.config.collect_security {
+                        out.events.push(unlisted(share, &e));
                     }
                     out.events.push(ScanEvent::Error(ScanIssue {
                         path: Some(target),
@@ -969,7 +1059,8 @@ async fn execute(ctx: &Arc<WorkerContext>, work: &Work) -> Result<WorkOutput> {
                 out.statistics.skipped += 1;
                 return Ok(out);
             }
-            let eval_cfg = ctx.eval_config(ctx.operation_deadline());
+            let deadline = ctx.operation_deadline();
+            let eval_cfg = ctx.eval_config(deadline);
             let dir_str = entry.target.as_display_cow();
             let evaluation = ctx
                 .rules
@@ -983,6 +1074,7 @@ async fn execute(ctx: &Arc<WorkerContext>, work: &Work) -> Result<WorkOutput> {
                 out.events.push(ScanEvent::Directory(DirectoryFinding {
                     path: entry.target.clone(),
                     rule,
+                    security: None,
                 }));
             }
             if library.is_none() && sccm::is_content_library(&entry.target) {
@@ -1005,6 +1097,30 @@ async fn execute(ctx: &Arc<WorkerContext>, work: &Work) -> Result<WorkOutput> {
                 out.children.reserve(listing.entries.len());
                 for entry in listing.entries {
                     add_entry(&mut out, entry, depth + 1, library.clone(), None);
+                }
+            }
+            // After the listing, which matters more if the server is slow.
+            let share_root = match &entry.target {
+                Target::Smb { host, share, path } if path.is_empty() => Some((host, share)),
+                _ => None,
+            };
+            let found = |event: &ScanEvent| matches!(event, ScanEvent::Directory(_));
+            if (share_root.is_some() || out.events.iter().any(found))
+                && let Some(security) = ctx.security(&entry.target, deadline).await
+            {
+                for event in &mut out.events {
+                    if let ScanEvent::Directory(finding) = event {
+                        finding.security = Some(security.clone());
+                    }
+                }
+                if let Some((host, share)) = share_root {
+                    out.events.push(ScanEvent::ShareRecord(ShareRecord {
+                        host: host.clone(),
+                        share: share.clone(),
+                        remark: None,
+                        listable: true,
+                        security,
+                    }));
                 }
             }
         }
@@ -1183,6 +1299,7 @@ async fn scan_file(
             })),
         }
     }
+    let security = ctx.security(&entry.target, deadline).await;
     for rule in evaluation.matches {
         out.events.push(ScanEvent::Finding(Finding {
             path: target.clone(),
@@ -1192,6 +1309,7 @@ async fn scan_file(
             readable,
             rule,
             copied_to: copied_to.clone(),
+            security: security.clone(),
         }));
     }
     Ok(())
