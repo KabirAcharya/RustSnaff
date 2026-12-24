@@ -20,6 +20,7 @@ use std::{
     any::Any,
     borrow::Cow,
     collections::{BTreeMap, HashMap, HashSet},
+    hash::{BuildHasher, RandomState},
     panic::AssertUnwindSafe,
     path::{Path, PathBuf},
     sync::Arc,
@@ -241,7 +242,7 @@ impl Scanner {
             PendingQueue::new(self.config.max_file_queue, disk),
             PendingQueue::new(self.config.max_share_queue, disk),
         ];
-        let mut seen: HashSet<WorkKey> = HashSet::new();
+        let mut seen = Seen::default();
         let mut host_work = HostWork::default();
         for host in plan.hosts {
             enqueue(&mut queues, &mut seen, &mut host_work, Work::Host { host })?;
@@ -382,7 +383,7 @@ impl Scanner {
                                     if let Some(cfg) = inline_cfg
                                         && let Work::File { ref entry, ref logical } = child
                                     {
-                                        if !seen.insert(child.key()) {
+                                        if !seen.insert(&child.key()) {
                                             continue;
                                         }
                                         if let Target::Local(path) = &entry.target
@@ -590,6 +591,27 @@ impl TargetKey {
     }
 }
 
+/// The work a scan has already taken on, so that nothing is done twice.
+///
+/// It keeps a 128-bit hash of each key, not the key: it has an entry for every
+/// file in the scan, a domain's shares hold tens of millions, and their paths
+/// took about 500 bytes each. The hashes are two independently keyed 64-bit
+/// ones. Among a billion files, the chance that any two collide (and one is
+/// missed) is below 1 in 10^20.
+#[derive(Default)]
+struct Seen {
+    hashes: HashSet<[u64; 2]>,
+    hashers: [RandomState; 2],
+}
+
+impl Seen {
+    /// Whether `key` is new.
+    fn insert(&mut self, key: &WorkKey) -> bool {
+        let hash = self.hashers.each_ref().map(|hasher| hasher.hash_one(key));
+        self.hashes.insert(hash)
+    }
+}
+
 #[derive(PartialEq, Eq, Hash)]
 enum WorkKey {
     Host(Box<str>),
@@ -709,11 +731,11 @@ impl Work {
 }
 fn enqueue(
     queues: &mut [PendingQueue<Work>; 4],
-    seen: &mut HashSet<WorkKey>,
+    seen: &mut Seen,
     host_work: &mut HostWork,
     work: Work,
 ) -> Result<()> {
-    if seen.insert(work.key()) {
+    if seen.insert(&work.key()) {
         host_work.add(&work);
         queues[work.queue()].push(work)?;
     }
@@ -1209,4 +1231,23 @@ fn safe_component(name: &str) -> String {
         }
     }
     value.trim_end_matches('.').to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn work_is_new_once_and_only_for_the_same_kind_and_target() {
+        let target = |path: &str| {
+            TargetKey::from_target(&Target::smb("files.example.test", "Team", path).unwrap())
+        };
+        let mut seen = Seen::default();
+        assert!(seen.insert(&WorkKey::File(target(r"a\b.txt"), None)));
+        assert!(!seen.insert(&WorkKey::File(target(r"A\B.TXT"), None)));
+        assert!(seen.insert(&WorkKey::File(target(r"a\c.txt"), None)));
+        assert!(seen.insert(&WorkKey::Directory(target(r"a\b.txt"))));
+        assert!(seen.insert(&WorkKey::File(target(r"a\b.txt"), Some(target("x.ini")))));
+        assert!(!seen.insert(&WorkKey::File(target(r"a\b.txt"), Some(target("X.INI")))));
+    }
 }
